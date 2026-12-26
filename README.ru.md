@@ -4,6 +4,22 @@
 
 [Скачать](https://github.com/moderubias/attentracker/releases/latest) · [API для Rust и iOS](sdk/README.md) · [Стать тестировщиком](https://t.me/moderubias) · [English](README.md)
 
+## Скачать приложение · Download
+
+| Устройство | Готовый файл |
+| --- | --- |
+| **Windows 10 / 11** · большинство компьютеров | [Скачать для Windows · ZIP](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-windows-x86_64.zip) |
+| **Ubuntu 24.04** · Intel и AMD | [Установить для Linux · DEB](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-linux-x86_64.deb) |
+| **Android 8+** | [Скачать для Android · APK](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-Android.apk) |
+| **Mac** | [Apple Silicon](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-macos-arm64.zip) · [Intel](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-macos-x86_64.zip) |
+| **ARM64 и другие варианты Linux** | [Windows ARM64](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-windows-arm64.zip) · [Linux ARM64](https://github.com/moderubias/attentracker/releases/latest/download/Attentracker-linux-arm64.deb) · [Все файлы](https://github.com/moderubias/attentracker/releases/latest) |
+
+**Для тестировщиков.** Нажмите ссылку для своей системы. На Windows распакуйте весь ZIP и откройте **Attentracker.exe**. На Ubuntu откройте DEB через установщик приложений. Ни Git, ни Rust устанавливать не нужно.
+
+Выберите камеру, включите «Учитывать простой системы» для активной работы или «Считать чтение у экрана работой» для чтения. Нажмите **Начать наблюдение**, затем **Активность**. Телефон и микрофон включаются отдельно. Для смены языка откройте **Settings → Language → Русский**.
+
+[Написать тестировщикам](https://t.me/moderubias)
+
 ![График активности в тёмной теме, демонстрационные данные](docs/screenshots/ru-timeline.png)
 
 *Снимок интерфейса с демонстрационными наблюдениями.*

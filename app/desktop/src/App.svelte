@@ -540,6 +540,9 @@
                 {#if preview}<span class="frame-tag">#{preview.sequence}</span>{/if}
               </div>
 
+              {#if !busy && !inputEnabled && !readingEnabled}
+                <p class="field-note setup-note">{t("To count work time, enable system idle or reading mode. With both off, the camera alone cannot confirm work.","Для учёта работы включите сигнал простоя системы или чтение. Одна камера без этих настроек не подтверждает работу.")}</p>
+              {/if}
               {#if previewEnabled && preview}
                 {@const frame = preview}
                 <div class="viewport" class:mirrored={mirror} style:aspect-ratio={frame.width + "/" + frame.height}>
@@ -593,6 +596,9 @@
                     <label class="mirror-option"><input type="checkbox" bind:checked={mirror} />{t("Mirror view","Зеркало")}</label>
                   {/if}
                 </div>
+                {#if !snapshot.inputSource && !readingEnabled && snapshot.phase === "running"}
+                  <p class="field-note">{t("No idle signal. Enable reading mode or check input support before your next session.","Нет сигнала ввода. Перед следующей сессией проверьте поддержку простоя или включите режим чтения.")}</p>
+                {/if}
                 <p class="stage-sub">{snapshot.cameraFormat ?? t("Waiting for first frame","Ожидаем первый кадр")}</p>
               {/if}
               {#if snapshot.session && snapshot.framesAnalyzed > 0}

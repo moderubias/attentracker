@@ -1104,3 +1104,5 @@ dd { margin:0; font-weight:650; }
 }
 .large .app-footer { flex-wrap: wrap; }
 .large .kiyoro-link { margin-left:auto; }
+
+.setup-note { margin: 0 0 var(--space-md); padding: 12px; border-left: 3px solid var(--accent); background: var(--paper-2); }

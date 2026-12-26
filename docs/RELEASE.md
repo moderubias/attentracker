@@ -1,5 +1,9 @@
 ## Attentracker 0.2.0 • public testing build
 
+**Тестировщикам Windows 10/11** обычно нужен файл `Attentracker-windows-x86_64.zip` в разделе Assets. Распакуйте его и откройте `Attentracker.exe`. Для Ubuntu 24.04 на Intel или AMD выберите `Attentracker-linux-x86_64.deb`. На Android — `Attentracker-Android.apk`. Архивы Source code предназначены для разработчиков.
+
+[Как пользоваться](https://github.com/moderubias/attentracker/blob/main/README.ru.md) · [Сообщить о результате](https://t.me/moderubias)
+
 This is an early local-first activity tracker by the Kiyoro team. It records estimates in eight categories and never scores productivity. Start only with permission from those present.
 
 - **Windows 10/11** · extract the matching ZIP and run Attentracker.exe. Requires WebView2.

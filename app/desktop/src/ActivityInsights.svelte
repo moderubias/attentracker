@@ -6,6 +6,15 @@
   }=$props();
   let minutes=$state(5);
   let picked=$state<number|null>(null);
+  let focused=$state(59);
+  function move(event:KeyboardEvent, index:number) {
+    const next=({ArrowLeft:index-1, ArrowRight:index+1, Home:0, End:59} as Record<string,number>)[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    const group=(event.currentTarget as HTMLButtonElement).parentElement;
+    const target=group?.children.item(Math.max(0, Math.min(59,next))) as HTMLButtonElement | null;
+    target?.focus();
+  }
   let filter=$state<TrackedState|null>(null);
   const t=(en:string,rus:string)=>ru ? rus : en;
   const colors=["#9a9fa9","#158674","#51a9b0","#d87635","#9572ba","#4679cb","#b99932","#777c8b"];
@@ -43,7 +52,8 @@
     <div class="bars" role="group" aria-label={t("Activity intervals","Интервалы активности")}>
       {#each chart.bins as bin,i}
         <button class:picked={picked===i} aria-label={summary(i)} title={summary(i)}
-          onfocus={()=>picked=i} onpointerenter={()=>picked=i} onclick={()=>picked=i}>
+          tabindex={focused===i?0:-1} onkeydown={e=>move(e,i)}
+          onfocus={()=>{focused=i;picked=i;}} onpointerenter={()=>picked=i} onclick={()=>picked=i}>
           {#each STATES as state,j}
             <span style:background={colors[j]} style:height={100*bin[state]/chart.binMs+"%"} style:opacity={!filter||filter===state?1:0.15}></span>
           {/each}
