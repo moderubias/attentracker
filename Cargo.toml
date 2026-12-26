@@ -18,10 +18,9 @@ license = "MIT OR Apache-2.0"
 attent-camera = { path = "crates/attent-camera" }
 attent-model = { path = "crates/attent-model" }
 attent-activity = { path = "crates/attent-activity" }
-attent-core = { path = "crates/attent-core" }
 
 # Tensor operations
-kernix = "0.13"
+kernix = { version = "0.14.0", default-features = false, features = ["std"] }
 
 # Rust ONNX Inference
 # tract-onnx = "0.23.10"
@@ -36,9 +35,7 @@ image = { version = "0.25", default-features = false }
 # Applications
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 bytemuck = "1.25.2"
 
 [profile.release]

@@ -1,9 +1,8 @@
 # Offload Linux Tauri compilation to a Debian/Ubuntu server
 
 This document describes building the Rust backend on a Linux server and running
-it locally on the developer's Arch Linux desktop. The development frontend
-(Vite) remains on the local machine. Do not run `pnpm tauri dev` locally in
-this workflow: that would start another local Cargo build.
+it locally on the developer's Arch Linux desktop. The release workflow also builds the frontend remotely. Running
+`pnpm tauri dev` on the laptop starts a local Cargo build.
 
 **Compatibility conditions:** both machines must use the same CPU architecture
 (e.g. x86_64), and the local machine must provide dynamic libraries required by
@@ -28,83 +27,56 @@ When `v4l2-sys-mit` fails with "Unable to find libclang", install
 `libclang-dev`. In unusual LLVM layouts, set `LIBCLANG_PATH` to the
 directory containing `libclang.so`.
 
-## 2. Sync the source and prebuilt frontend
+## 2. Build in an isolated directory and retrieve the binary
 
-From the **local** checkout root, on the diagnostic branch:
-
-```bash
-git pull --ff-only
-pnpm --dir app/desktop install --frozen-lockfile
-pnpm --dir app/desktop build
-ssh kiyoromi 'mkdir -p ~/attentracker-build'
-rsync -az --info=progress2 \
-  --exclude='.git/' --exclude='target/' --exclude='node_modules/' \
-  --exclude='.env' --exclude='.env.*' --exclude='.venv/' \
-  ./ kiyoromi:~/attentracker-build/
-```
-
-Do **not** exclude `app/desktop/dist/` in this workflow. The Tauri
-build may need it during context generation.
-
-## 3. Compile Rust remotely
+Run this in Bash from the checkout root. The server needs Node, pnpm and
+the Rust toolchain. This sends source files and model weights only. The
+frontend, Cargo output, temporary files and dependency caches all stay in
+a private build directory. The remote trap removes it after transfer,
+including on an ordinary command failure. Check the printed path after an
+interrupted SSH session.
 
 ```bash
+set -euo pipefail
+bash scripts/fetch-yunet-dynamic.sh
+out=app/desktop/src-tauri/target/release
+mkdir -p "$out"
+binary=$(mktemp "$out/attentracker.XXXXXXXX")
+trap 'rm -f -- "$binary"' EXIT
+tar cf - Cargo.toml Cargo.lock crates models/yunet{,-dynamic}.onnx \
+  assets/icons/icon.jpg \
+  app/desktop/{index.html,package.json,pnpm-lock.yaml,pnpm-workspace.yaml,src,tsconfig.json,vite.config.ts} \
+  app/desktop/src-tauri/{Cargo.toml,Cargo.lock,src,build.rs,capabilities,tauri.conf.json} |
 ssh kiyoromi '
   set -eu
-  . "$HOME/.cargo/env"
-  cd "$HOME/attentracker-build"
-  clang_lib="$(find /usr/lib -name libclang.so -print -quit)"
-  if [ -z "$clang_lib" ]; then
-    echo "libclang.so missing: install libclang-dev" >&2
-    exit 1
-  fi
-  export LIBCLANG_PATH="$(dirname "$clang_lib")"
-  CARGO_BUILD_JOBS=4 cargo build --locked \
-    --manifest-path app/desktop/src-tauri/Cargo.toml
-'
+  exec 3>&1 1>&2
+  d=$(mktemp -d /var/tmp/attentracker.XXXXXXXX)
+  echo "$d"
+  trap "cd /; rm -rf -- $d; test ! -e $d" EXIT
+  cd "$d"
+  export TMPDIR="$d" XDG_CACHE_HOME="$d/cache" CARGO_HOME="$d/cargo" CARGO_BUILD_JOBS=2
+  tar xf -
+  cd app/desktop
+  HOME="$d" pnpm install --store-dir="$d/store" --frozen-lockfile
+  HOME="$d" pnpm build
+  cd src-tauri
+  nice -n 15 cargo build --locked --release --features tauri/custom-protocol
+  cat target/release/attentracker-desktop >&3
+' > "$binary"
+test -s "$binary"
+chmod 700 "$binary"
+ldd "$binary"
+trap - EXIT
+echo "$binary"
 ```
 
-Use 2 jobs if available memory is scarce. Initial compilation is
-substantial, but subsequent builds reuse the server's `target/` cache.
+Check for missing shared libraries before starting the new executable.
+Each run creates a separate file so the existing executable stays intact.
+The embedded UI and models work without Vite or the checkout. Only set
+`ATTENT_MODEL_PATH` when testing a compatible model override.
 
-## 4. Transfer only the binary
+## 3. Development server
 
-```bash
-mkdir -p app/desktop/src-tauri/target/debug
-rsync -av --progress \
-  kiyoromi:~/attentracker-build/app/desktop/src-tauri/target/debug/attentracker-desktop \
-  app/desktop/src-tauri/target/debug/
-ldd app/desktop/src-tauri/target/debug/attentracker-desktop | grep 'not found' || true
-```
-
-The `ldd` output should contain no "not found" entries. If there are
-missing libraries, install compatible local Arch Linux packages.
-
-## 5. Run on Arch without compiling Rust
-
-In **terminal A** (from the checkout root):
-
-```bash
-pnpm --dir app/desktop dev
-```
-
-Leave Vite running. In **terminal B**, also from the checkout root:
-
-```bash
-ATTENT_MODEL_PATH="$PWD/models/yunet.onnx" \
-RUST_LOG='warn,attentracker_desktop=trace,attent_core=debug,attent_camera=trace,attent_model=trace' \
-  ./app/desktop/src-tauri/target/debug/attentracker-desktop \
-  2>&1 | tee "$HOME/attentracker-remote-built-trace.log"
-```
-
-`ATTENT_MODEL_PATH` exists to override the compile-time model location,
-which otherwise points to the **server's** source checkout. The file
-`models/yunet.onnx` must exist locally.
-
-The debug Tauri binary loads the Vite dev URL configured in
-`app/desktop/src-tauri/tauri.conf.json`. Running the binary without Vite
-will not serve the desktop UI. A release/bundled executable requires a
-different build workflow.
-
-If the binary cannot launch, collect its stderr and `ldd` output before
-trying a different compiler or rebuilding the entire project locally.
+To build a debug binary instead, omit `--release --features tauri/custom-protocol`
+and copy the executable from `target/debug/`. Start the Vite server on the
+laptop with `pnpm --dir app/desktop dev`, then launch that debug binary.

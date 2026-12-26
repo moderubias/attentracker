@@ -6,8 +6,8 @@ decoupling camera capture; do not assume equivalent FPS until benchmarked.
 
 ## Architecture
 
-- A single camera owner continuously obtains and decodes frames at its
-  negotiated rate, retaining only the newest `Arc<CapturedFrame>`.
+- A single camera owner drains the device continuously and skips unnecessary
+  decoding at lower analysis rates with preview hidden, retaining only the newest `Arc<CapturedFrame>`.
 - The model worker selects the newest **unprocessed** sequence number; old
   frames are intentionally skipped rather than queued.
 - A separate bounded, one-slot JPEG encoder receives opt-in samples from the
@@ -17,7 +17,11 @@ decoupling camera capture; do not assume equivalent FPS until benchmarked.
   or webview cannot keep up.
 - The preview overlays are taken from the most recent analyzed frame, with a
   **350 ms freshness limit**. These are approximate overlays on a newer
-  camera frame; the source detection sequence and age are shown in the UI.
+  camera frame. The UI shows the source detection sequence and time difference.
+- If total frame age exceeds 350 ms, live view can have no overlay at all.
+  With preview off, choose **Analyzed frames only** to show the image that
+  produced the detections. No frame captured before the current permission
+  can enter this mode. Its display rate follows the analysis loop.
 - Turning preview off drops its retained encoded image and prevents an
   in-flight encoder result from being published by using a generation fence.
   It does **not** stop monitoring or bypass the camera input required by ML.
@@ -34,6 +38,12 @@ decoupling camera capture; do not assume equivalent FPS until benchmarked.
 | `Away` | No face detected continuously for >=8 seconds | Possibly away, not proof of absence |
 | `Working` | One face and OS input observed within the recent-activity threshold | Possible computer activity, not productivity |
 | `Idling` | One face and OS input idle for >=60 seconds | Possible computer idling |
+
+Kernix 0.14 combines previous support with the latest detector score via a
+linear temporal filter. The time constant is 300 ms, minimum support 0.55.
+These are explicit heuristic weights. A gap over 2 s, multiple faces or invalid
+scores reset the filter. Sparse samples cannot confirm continuous absence.
+The optional Wayland observer is off by default.
 
 The activity classifier applies separate entry/exit thresholds: `Working`
 needs a confirmed face plus input-idle evidence below **0.9 seconds** to
@@ -68,64 +78,18 @@ actual work or physical absence is correct.
 
 ## Offloaded build (no Rust compiler on the laptop)
 
-From the laptop's repository root:
+Use the [isolated remote build instructions](remote-build.md) from
+the checkout root. The dynamic model must be present at build time for
+160/320 px. Run the downloaded executable on the camera host.
 
 ```sh
-cd ~/All_Work_Folders/moderubias/projects/attentracker
-git status --short
-git fetch origin
-git switch --track origin/feature/live-preview-and-activity-states
-pnpm --dir app/desktop install --frozen-lockfile
-pnpm --dir app/desktop build
-rsync -az --info=progress2 \
-  --exclude='.git/' --exclude='target/' --exclude='node_modules/' \
-  --exclude='.env' --exclude='.env.*' --exclude='.venv/' \
-  ./ kiyoromi:~/attentracker-build/
-```
-
-If the branch already exists locally, use
-`git switch feature/live-preview-and-activity-states` then
-`git pull --ff-only`. Preserve uncommitted changes before switching
-(`git stash push -u -m "before-live-preview"`); never discard them.
-
-On the Debian build server (over SSH), compile the production Tauri
-protocol while reusing its existing `target` directory. **Do not use
-`--offline` the first time**: Wayland dependencies may be new.
-
-```sh
-ssh kiyoromi '
-  set -eu
-  . "$HOME/.cargo/env"
-  cd "$HOME/attentracker-build"
-  CLANG_LIB="$(find /usr/lib -name libclang.so -print -quit)"
-  test -n "$CLANG_LIB"
-  export LIBCLANG_PATH="$(dirname "$CLANG_LIB")"
-  CARGO_BUILD_JOBS=4 cargo build --release \
-    --features tauri/custom-protocol \
-    --manifest-path app/desktop/src-tauri/Cargo.toml
-'
-```
-
-Back on the laptop:
-
-```sh
-mkdir -p app/desktop/src-tauri/target/release
-rsync -av --progress \
-  kiyoromi:~/attentracker-build/app/desktop/src-tauri/target/release/attentracker-desktop \
-  app/desktop/src-tauri/target/release/
-ATTENT_MODEL_PATH="$PWD/models/yunet-dynamic.onnx" \
 RUST_LOG='warn,attentracker_desktop=info,attent_core=info,attent_camera=info,attent_model=info,attent_activity=info' \
-  ./app/desktop/src-tauri/target/release/attentracker-desktop \
-  2>&1 | tee "$HOME/attentracker-live-preview.log"
+  "$binary" 2>&1 | tee "$HOME/attentracker-live-preview.log"
 ```
-
-The `models/yunet-dynamic.onnx` file must already be present and
-checksum-verified with `bash scripts/fetch-yunet-dynamic.sh`. The
-app still uses the original fixed model at 640 when it is available.
 
 ## On-device acceptance checks
 
-1. Choose **320×320**, Max, preview **off**, and observe analyzed FPS
+1. Enable the system idle option for the input checks. Choose **320×320**, Max, preview **off**, and observe analyzed FPS
    for >=30 s. Compare against the previous 20–21 FPS result.
 2. Enable preview for >=30 s and confirm responsive live video with
    overlays that show their age and source sequence. Face boxes are
@@ -136,7 +100,7 @@ app still uses the original fixed model at 640 when it is available.
    analyzed FPS are **different measurements**.
 4. Hide preview: camera image disappears immediately. Stop monitoring:
    no more capture/idle readings are made after worker shutdown.
-5. Remain out of frame for >=8 s; observe `Away`. Re-enter the frame
+5. Start again. Remain out of frame for >=8 s; observe `Away`. Re-enter the frame
    and see `Unknown` or input-derived `Working/Idling`.
 6. On Niri, if `input_source` becomes Wayland, test typing/mouse
    activity. Continuous user activity with ~1-second gaps should not
@@ -144,8 +108,8 @@ app still uses the original fixed model at 640 when it is available.
    Then leave input untouched for >=60 s while visible.
    The UI should show provisional `Working` and `Idling`
    appropriately. Do not use automated synthetic input.
-7. Toggle Stop/Start repeatedly and verify the app opens the camera
-   exactly once per session and no preview frames from an old session
+7. Toggle Stop/Start repeatedly and verify there is only one active stream
+   per session and no preview frames from an old session
    reappear.
 
 ```sh

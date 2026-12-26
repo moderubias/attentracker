@@ -36,12 +36,24 @@ impl YuNetModel {
     /// YuNet output head sizes depend on the input side, so preprocessing and
     /// postprocessing must use exactly the same value.
     pub fn load_for_side(path: impl AsRef<Path>, input_side: u32) -> Result<Self> {
+        Self::compile(Some(path.as_ref()), &[], input_side)
+    }
+
+    pub fn from_bytes(data: &[u8], input_side: u32) -> Result<Self> {
+        Self::compile(None, data, input_side)
+    }
+
+    fn compile(path: Option<&Path>, bytes: &[u8], input_side: u32) -> Result<Self> {
         ensure!(
             matches!(input_side, 160 | 320 | 640),
             "unsupported YuNet input side: {input_side}"
         );
         let begun = Instant::now();
-        let mut model = tract::onnx()?.load(path)?;
+        let loader = tract::onnx()?;
+        let mut model = match path {
+            Some(path) => loader.load(path)?,
+            None => loader.load_buffer(bytes)?,
+        };
         // The upstream dynamic-shape YuNet needs concrete dimensions at
         // Tract plan compilation time, including the 640x640 baseline.
         // The old, fixed-640 graph cannot be changed merely by setting
@@ -56,7 +68,10 @@ impl YuNetModel {
             load_ms = begun.elapsed().as_secs_f64() * 1000.0,
             "ONNX model loaded"
         );
-        Ok(Self { runtime, input_side })
+        Ok(Self {
+            runtime,
+            input_side,
+        })
     }
 
     pub fn infer(&self, input: &YuNetInput) -> Result<YuNetOutput> {
@@ -187,11 +202,18 @@ mod tests {
                 received_at: SystemTime::UNIX_EPOCH,
                 received_tick: Instant::now(),
             };
-            let output = model.infer(&input)
+            let output = model
+                .infer(&input)
                 .unwrap_or_else(|err| panic!("infer dynamic YuNet at {side}px failed: {err:#}"));
             assert_eq!(output.tensors.len(), 12);
-            assert_eq!(output.tensors[0].shape, vec![1, (side as usize / 8).pow(2), 1]);
-            assert_eq!(output.tensors[6].shape, vec![1, (side as usize / 8).pow(2), 4]);
+            assert_eq!(
+                output.tensors[0].shape,
+                vec![1, (side as usize / 8).pow(2), 1]
+            );
+            assert_eq!(
+                output.tensors[6].shape,
+                vec![1, (side as usize / 8).pow(2), 4]
+            );
         }
     }
 

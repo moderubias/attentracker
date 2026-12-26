@@ -1,6 +1,6 @@
 # Attentracker: diagnostic collection (Linux / Arch)
 
-All diagnostics are **numeric**. Image pixels, face crops, JPEG contents, keyboard input and audio are never logged by the application. The optional camera preview remains in memory and only goes to the local WebView.
+Performance counters are numeric. Device messages and failures can include names and local paths. Image pixels, face crops, JPEG contents, keyboard input and audio are never logged by the application. The optional camera preview remains in memory and only goes to the local WebView.
 
 ## Before running
 
@@ -25,7 +25,7 @@ RUST_LOG='warn,attentracker_desktop=info,attent_core=info,attent_camera=info,att
   pnpm tauri dev 2>&1 | tee "$HOME/attentracker-performance.log"
 ```
 
-Use the **same camera, lighting and preview state**. Run and record: Balanced 250 ms for 30 s; Stop; Max 0 ms for 30 s; Stop. Repeat once. Then repeat with preview enabled. Do not run two copies of the program or another program that holds the camera.
+Use the **same camera, lighting and preview state**. Run and record: 4/s (250 ms) for 30 s; Stop; Max 0 ms for 30 s; Stop. Repeat once. Then repeat with preview enabled. Do not run two copies of the program or another program that holds the camera.
 
 The backend emits `attent_core::telemetry event=monitor_window` roughly every 5 s and the frontend emits `attentracker_desktop::frontend event=frontend_window` every 5 s. They cover different intervals and are not frame-by-frame synchronized.
 
@@ -48,7 +48,7 @@ Reproduce just one suspicious profile for 15–30 s, then Stop and exit. The tra
 | `attent_model::inference` | Tensor allocation/copy, Tract execution and ONNX output copy |
 | `attent_model::detector` | Rejected/low-score candidates, NMS suppression and accepted faces |
 | `attent_core::pipeline` | Per-pass timings, observation period, scheduler gap and timestamp continuity |
-| `attent_core::telemetry` | 5 s FPS and mean/p95/max timing breakdown, preview successes/errors |
+| `attent_core::telemetry` | 5 s FPS and mean/p95/max timing breakdown. See capture_window for drops and preview_window for encoder results |
 | `attentracker_desktop::frontend` | Poll frequency, IPC latency, preview updates vs actual image loads |
 | `attentracker_desktop::watchdog` | Monitoring is running but no new numeric snapshot arrived after a grace period |
 

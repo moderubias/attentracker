@@ -61,8 +61,12 @@ impl PreviewWorker {
                 let mut sum_ms = 0.0_f64;
                 let mut max_ms = 0.0_f64;
 
-                let report = |reason: &str, count: &mut u64, errors: &mut u64,
-                              sum_ms: &mut f64, max_ms: &mut f64, started: &mut Instant| {
+                let report = |reason: &str,
+                              count: &mut u64,
+                              errors: &mut u64,
+                              sum_ms: &mut f64,
+                              max_ms: &mut f64,
+                              started: &mut Instant| {
                     if *count + *errors > 0 {
                         info!(
                             target: "attent_core::preview",
@@ -83,7 +87,30 @@ impl PreviewWorker {
                     *started = Instant::now();
                 };
 
-                for job in rx {
+                loop {
+                    // A suspended or crashed WebView cannot keep the JPEG stream armed.
+                    // Acquire locks in the same order as set_preview_enabled.
+                    if enabled.load(Ordering::Acquire) {
+                        let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+                        if state
+                            .preview_requested_at
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(3))
+                        {
+                            generation.fetch_add(1, Ordering::AcqRel);
+                            enabled.store(false, Ordering::Release);
+                            *slot = None;
+                            state.last_preview_ms = None;
+                            state.last_preview_error = None;
+                            state.preview_started_at = None;
+                            state.analyzed_preview = false;
+                        }
+                    }
+                    let job = match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     // Generation fences stale frames across disable/re-enable.
                     if !enabled.load(Ordering::Acquire)
                         || generation.load(Ordering::Acquire) != job.generation
@@ -92,9 +119,8 @@ impl PreviewWorker {
                     }
 
                     let encode_started = Instant::now();
-                    let outcome = encode_preview_rgb(
-                        &job.frame.rgb, job.frame.meta.sequence, &job.faces
-                    );
+                    let outcome =
+                        encode_preview_rgb(&job.frame.rgb, job.frame.meta.sequence, &job.faces);
                     let elapsed_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
                     match outcome {
                         Ok(mut image) => {
@@ -114,8 +140,9 @@ impl PreviewWorker {
                                 && generation.load(Ordering::Acquire) == job.generation
                             {
                                 *slot = Some(image);
+                            } else {
+                                continue;
                             }
-                            drop(slot);
                             let mut state = status.lock().unwrap_or_else(|p| p.into_inner());
                             state.last_preview_ms = Some(elapsed_ms);
                             state.last_preview_error = None;
@@ -131,17 +158,31 @@ impl PreviewWorker {
                                 "asynchronous JPEG preview encoding failed"
                             );
                             let mut state = status.lock().unwrap_or_else(|p| p.into_inner());
-                            state.last_preview_error = Some(err.to_string());
+                            if generation.load(Ordering::Acquire) == job.generation {
+                                state.last_preview_error = Some(err.to_string());
+                            }
                             errors += 1;
                         }
                     }
                     if started.elapsed() >= window {
-                        report("periodic", &mut count, &mut errors,
-                               &mut sum_ms, &mut max_ms, &mut started);
+                        report(
+                            "periodic",
+                            &mut count,
+                            &mut errors,
+                            &mut sum_ms,
+                            &mut max_ms,
+                            &mut started,
+                        );
                     }
                 }
-                report("stopped", &mut count, &mut errors,
-                       &mut sum_ms, &mut max_ms, &mut started);
+                report(
+                    "stopped",
+                    &mut count,
+                    &mut errors,
+                    &mut sum_ms,
+                    &mut max_ms,
+                    &mut started,
+                );
             })?;
         Ok(Self {
             sender: Some(tx),
@@ -150,7 +191,10 @@ impl PreviewWorker {
     }
 
     pub(crate) fn sender(&self) -> SyncSender<PreviewJob> {
-        self.sender.as_ref().expect("preview sender present").clone()
+        self.sender
+            .as_ref()
+            .expect("preview sender present")
+            .clone()
     }
 
     pub(crate) fn submit(sender: &SyncSender<PreviewJob>, job: PreviewJob) -> Result<SubmitResult> {

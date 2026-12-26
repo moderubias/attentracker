@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use attent_activity::{ActivityClassifier, ActivityState, InputEvidence, InputIdleMonitor};
+use attent_activity::{ActivityState, InputEvidence, InputIdleMonitor, TemporalClassifier};
 use attent_camera::prepare_yunet;
 use attent_model::{DetectorConfig, YuNetDetector, YuNetModel};
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, Resolution};
@@ -20,7 +20,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::capture_worker::{CaptureWorker, DetectionSample, SharedDetections};
 use crate::diagnostics::{DiagnosticsWindow, FrameTimings, scheduler_gap_ms};
 use crate::preview::FramePreview;
-use crate::preview_worker::PreviewWorker;
+use crate::preview_worker::{PreviewJob, PreviewWorker, SubmitResult};
 
 #[derive(Clone, Debug)]
 pub struct MonitorConfig {
@@ -28,6 +28,9 @@ pub struct MonitorConfig {
     pub sample_interval: Duration,
     pub model_input_side: u32,
     pub model_path: PathBuf,
+    pub embedded_model: Option<&'static [u8]>,
+    pub input_enabled: bool,
+    pub camera_name: Option<String>,
 }
 
 impl MonitorConfig {
@@ -89,6 +92,23 @@ pub struct MonitorSnapshot {
     /// Missing means no OS-wide input evidence; never assume activity.
     pub input_source: Option<String>,
     pub camera_index: Option<u32>,
+    pub model_input_side: Option<u32>,
+    pub interval_ms: u64,
+    pub input_enabled: bool,
+    pub session: crate::Session,
+    pub preview_enabled: bool,
+    pub capture_age_ms: Option<u64>,
+    pub observation_age_ms: Option<u64>,
+    #[serde(skip)]
+    pub(crate) capture_at: Option<Instant>,
+    #[serde(skip)]
+    observation_at: Option<Instant>,
+    #[serde(skip)]
+    pub(crate) preview_requested_at: Option<Instant>,
+    #[serde(skip)]
+    pub(crate) preview_started_at: Option<Instant>,
+    #[serde(skip)]
+    pub(crate) analyzed_preview: bool,
     pub frames_analyzed: u64,
     pub face_count: Option<usize>,
     pub best_confidence: Option<f32>,
@@ -139,10 +159,28 @@ impl Monitor {
     }
 
     pub fn snapshot(&self) -> MonitorSnapshot {
-        self.snapshot
+        let mut status = self
+            .snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .clone();
+        status.session.summary();
+        status.preview_enabled = self.preview_enabled.load(Ordering::Acquire);
+        status.capture_age_ms = status.capture_at.map(|at| at.elapsed().as_millis() as u64);
+        status.observation_age_ms = status
+            .observation_at
+            .map(|at| at.elapsed().as_millis() as u64);
+        if status.capture_age_ms.is_some_and(|age| age > 2000)
+            || status
+                .observation_age_ms
+                .is_some_and(|age| age > status.interval_ms.saturating_mul(3).max(2000))
+        {
+            status.activity_state = ActivityState::Unknown;
+            status.presence = Presence::Unknown;
+            status.face_count = None;
+            status.best_confidence = None;
+        }
+        status
     }
 
     /// Returns a preview only if the user explicitly enabled it and it is newer.
@@ -150,7 +188,12 @@ impl Monitor {
         if !self.preview_enabled.load(Ordering::Relaxed) {
             return None;
         }
-        let result = self.preview
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .preview_requested_at = Some(Instant::now());
+        let result = self
+            .preview
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
@@ -170,12 +213,23 @@ impl Monitor {
     /// Explicitly opt into sending sampled camera images to this local UI.
     /// Disabling immediately drops the compressed frame retained in memory.
     pub fn set_preview_enabled(&self, enabled: bool) {
+        self.set_preview_mode(enabled, false);
+    }
+
+    /// The synchronized view shows a slower but exact detection frame.
+    pub fn set_preview_mode(&self, enabled: bool, analyzed: bool) {
         let mut slot = self.preview.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled && state.phase != MonitorPhase::Running {
+            return;
+        }
         self.preview_generation.fetch_add(1, Ordering::AcqRel);
         self.preview_enabled.store(enabled, Ordering::Release);
+        *slot = None;
+        state.preview_requested_at = enabled.then(Instant::now);
+        state.preview_started_at = state.preview_requested_at;
+        state.analyzed_preview = enabled && analyzed;
         if !enabled {
-            *slot = None;
-            let mut state = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             state.last_preview_ms = None;
             state.last_preview_error = None;
         }
@@ -217,6 +271,10 @@ impl Monitor {
             *status = MonitorSnapshot {
                 phase: MonitorPhase::Starting,
                 camera_index: Some(config.camera_index),
+                session: crate::Session::start(Instant::now()),
+                model_input_side: Some(config.model_input_side),
+                input_enabled: config.input_enabled,
+                interval_ms: config.sample_interval.as_millis() as u64,
                 ..MonitorSnapshot::default()
             };
         }
@@ -231,7 +289,14 @@ impl Monitor {
         let handle = match thread::Builder::new()
             .name("attent-cv-monitor".into())
             .spawn(move || {
-                let result = observe(config, &snapshot, &preview, &preview_enabled, &preview_generation, &stop_rx);
+                let result = observe(
+                    config,
+                    &snapshot,
+                    &preview,
+                    &preview_enabled,
+                    &preview_generation,
+                    &stop_rx,
+                );
                 // End-of-session is a privacy boundary even on camera errors.
                 // Holding this lock fences against an in-flight encoder publish.
                 {
@@ -241,6 +306,15 @@ impl Monitor {
                     *slot = None;
                 }
                 let mut state = snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                state.session.finish();
+                state.preview_started_at = None;
+                state.preview_requested_at = None;
+                state.analyzed_preview = false;
+                state.best_confidence = None;
+                state.capture_at = None;
+                state.observation_at = None;
+                state.last_preview_ms = None;
+                state.last_preview_error = None;
                 match result {
                     Ok(()) => {
                         info!(
@@ -298,7 +372,9 @@ impl Monitor {
             if !worker.handle.is_finished() {
                 {
                     let mut state = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                    state.phase = MonitorPhase::Stopping;
+                    if matches!(state.phase, MonitorPhase::Starting | MonitorPhase::Running) {
+                        state.phase = MonitorPhase::Stopping;
+                    }
                 }
                 info!(target: "attent_core::lifecycle", "monitor stop signal sent");
                 let _ = worker.stop.send(());
@@ -329,13 +405,20 @@ fn observe(
         "initializing YuNet and camera"
     );
     let load_started = Instant::now();
-    let model = YuNetModel::load_for_side(&config.model_path, config.model_input_side)
-        .with_context(|| format!(
-            "loading YuNet at {} for {}x{} input; if changing input resolution, fetch the upstream dynamic model using bash scripts/fetch-yunet-dynamic.sh and set ATTENT_MODEL_PATH to models/yunet-dynamic.onnx",
+    let model = match config.embedded_model {
+        Some(bytes) => YuNetModel::from_bytes(bytes, config.model_input_side),
+        None => YuNetModel::load_for_side(&config.model_path, config.model_input_side),
+    }
+    .with_context(|| {
+        format!(
+            "loading YuNet at {} for {}px",
             config.model_path.display(),
-            config.model_input_side,
             config.model_input_side
-        ))?;
+        )
+    })?;
+    if stop_rx.try_recv().is_ok() {
+        return Ok(());
+    }
     let model_load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
     let detector_config = DetectorConfig::default();
     info!(
@@ -356,14 +439,31 @@ fn observe(
         Arc::clone(shared),
     )?;
     let detections: SharedDetections = Arc::new(Mutex::new(None));
-    let preferred = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, 30);
+    let requested_fps = if config.sample_interval >= Duration::from_secs(1) {
+        15
+    } else {
+        30
+    };
+    let preferred = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, requested_fps);
+    if let Some(expected) = &config.camera_name {
+        let available = attent_camera::AttentCamera::devices()?;
+        ensure!(
+            available
+                .iter()
+                .any(|d| d.index().as_index().ok() == Some(config.camera_index)
+                    && d.human_name() == *expected),
+            "Camera device changed. Refresh the camera list."
+        );
+    }
     let capture_worker = CaptureWorker::spawn(
         CameraIndex::Index(config.camera_index),
         preferred,
+        config.sample_interval,
         preview_worker.sender(),
         Arc::clone(preview_enabled),
         Arc::clone(preview_generation),
         Arc::clone(&detections),
+        Arc::clone(shared),
     )?;
     info!(
         target: "attent_core::lifecycle",
@@ -371,35 +471,32 @@ fn observe(
         target_interval_ms = config.sample_interval.as_millis() as u64,
         "model initialized; camera capture and optional preview run independently"
     );
-    {
-        let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
-        if state.phase != MonitorPhase::Stopping {
-            state.phase = MonitorPhase::Running;
-        }
-    }
-
     let mut previous_sample_start: Option<Instant> = None;
     let mut previous_receive_tick: Option<Instant> = None;
     let mut previous_driver_timestamp: Option<Duration> = None;
     let mut last_analyzed_sequence = 0_u64;
     let mut stats = DiagnosticsWindow::new();
-    let mut classifier = ActivityClassifier::new();
+    let mut classifier = TemporalClassifier::default();
     let mut last_logged_activity = ActivityState::Unknown;
     // Start only after the user pressed Start. Drop stops the input observer
     // promptly and no keystrokes, coordinates or content are accessed.
-    let input_observer = InputIdleMonitor::start();
+    let input_observer = config.input_enabled.then(InputIdleMonitor::start);
+    let mut window_preview = preview_enabled.load(Ordering::Acquire);
     let mut previous_cycle: Option<(f64, f64)> = None;
-    loop {
+    'monitor: loop {
         // Wake periodically to honor Stop even if the camera is not delivering.
         if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             break;
         }
-        let Some(frame) = capture_worker.next_after(
-            last_analyzed_sequence, Duration::from_millis(100),
-        )? else {
+        let Some(frame) =
+            capture_worker.next_after(last_analyzed_sequence, Duration::from_millis(100))?
+        else {
             continue;
         };
-        let skipped = frame.meta.sequence.saturating_sub(last_analyzed_sequence.saturating_add(1));
+        let skipped = frame
+            .meta
+            .sequence
+            .saturating_sub(last_analyzed_sequence.saturating_add(1));
         last_analyzed_sequence = frame.meta.sequence;
 
         let begun = Instant::now();
@@ -418,7 +515,12 @@ fn observe(
             }
         }
         let receive_period_ms = previous_receive_tick.map(|previous| {
-            frame.meta.received_tick.duration_since(previous).as_secs_f64() * 1000.0
+            frame
+                .meta
+                .received_tick
+                .duration_since(previous)
+                .as_secs_f64()
+                * 1000.0
         });
         previous_receive_tick = Some(frame.meta.received_tick);
         let driver_timestamp_unchanged = matches!(
@@ -429,7 +531,8 @@ fn observe(
             previous_driver_timestamp = frame.meta.driver_timestamp;
         }
         let preprocess_started = Instant::now();
-        let input = prepare_yunet(&frame, config.model_input_side).context("preprocessing frame")?;
+        let input =
+            prepare_yunet(&frame, config.model_input_side).context("preprocessing frame")?;
         let preprocess_ms = preprocess_started.elapsed().as_secs_f64() * 1000.0;
 
         let inference_started = Instant::now();
@@ -446,11 +549,14 @@ fn observe(
             observed_at: frame.meta.received_tick,
             faces: faces.clone(),
         });
-        let input_idle_for = input_observer.idle_for();
-        let activity_state = classifier.observe(
-            Instant::now(),
-            Some(faces.len()),
-            InputEvidence { idle_for: input_idle_for },
+        let input_idle_for = input_observer.as_ref().and_then(InputIdleMonitor::idle_for);
+        let activity_state = classifier.classify(
+            frame.meta.received_tick,
+            faces.len(),
+            faces.first().map(|f| f.confidence),
+            InputEvidence {
+                idle_for: input_idle_for,
+            },
         );
         if activity_state != last_logged_activity {
             info!(
@@ -458,7 +564,7 @@ fn observe(
                 event = "activity_transition",
                 previous = ?last_logged_activity,
                 current = ?activity_state,
-                input_source = input_observer.source().unwrap_or("none"),
+                input_source = input_observer.as_ref().and_then(InputIdleMonitor::source).unwrap_or("none"),
                 input_idle_ms = input_idle_for.map(|duration| duration.as_millis() as u64),
                 face_count = faces.len(),
                 "provisional activity state changed; no raw input logged"
@@ -472,21 +578,29 @@ fn observe(
             break;
         }
 
-        // Preview is dispatched independently by the capture thread; preview
-        // events and JPEG timing appear in capture_window and preview_window.
-        let preview_requested = false;
-        let preview_enqueued = false;
-        let preview_error_occurred = false;
-
         let snapshot_lock_started = Instant::now();
         let snapshot_lock_wait_ms;
         {
             let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
             snapshot_lock_wait_ms = snapshot_lock_started.elapsed().as_secs_f64() * 1000.0;
+            if state.phase == MonitorPhase::Stopping {
+                break;
+            }
+            state.observation_at = Some(frame.meta.received_tick);
+            state.session.observe(
+                frame.meta.received_tick,
+                faces.len(),
+                input_idle_for.is_some(),
+                analysis_ms,
+                skipped,
+            );
             state.frames_analyzed = state.frames_analyzed.saturating_add(1);
             state.presence = Presence::from_count(faces.len());
             state.activity_state = activity_state;
-            state.input_source = input_observer.source().map(str::to_owned);
+            state.input_source = input_observer
+                .as_ref()
+                .and_then(InputIdleMonitor::source)
+                .map(str::to_owned);
             state.face_count = Some(faces.len());
             state.best_confidence = faces.first().map(|f| f.confidence);
             state.last_observed_at_ms = frame
@@ -504,6 +618,27 @@ fn observe(
             state.last_observation_period_ms = period_ms;
             state.last_analysis_ms = Some(analysis_ms);
             state.last_error = None;
+            // Do not put an old detection over a newer image. A separate mode
+            // sends only the frame processed by YuNet, even on a slow CPU.
+            if state.analyzed_preview
+                && preview_enabled.load(Ordering::Acquire)
+                && state
+                    .preview_started_at
+                    .is_some_and(|start| frame.meta.received_tick >= start)
+            {
+                let job = PreviewJob {
+                    frame: Arc::clone(&frame),
+                    faces: faces.clone(),
+                    detection_sequence: Some(frame.meta.sequence),
+                    detection_age_ms: Some(0.0),
+                    generation: preview_generation.load(Ordering::Acquire),
+                };
+                match PreviewWorker::submit(&preview_worker.sender(), job) {
+                    Ok(SubmitResult::Queued) => {}
+                    Ok(SubmitResult::Full) => state.session.dropped_previews += 1,
+                    Err(err) => state.last_preview_error = Some(err.to_string()),
+                }
+            }
         }
         let post_capture_age_ms = frame.meta.received_tick.elapsed().as_secs_f64() * 1000.0;
 
@@ -520,14 +655,10 @@ fn observe(
             post_capture_age_ms,
             snapshot_lock_wait_ms,
             driver_timestamp_unchanged,
-            preview_requested,
-            preview_enqueued,
-            preview_error: preview_error_occurred,
             decode_ms: frame.meta.decode_duration.as_secs_f64() * 1000.0,
             preprocess_ms,
             inference_ms,
             postprocess_ms,
-            preview_ms: 0.0,
             pipeline_ms: analysis_ms,
             iteration_ms,
             period_ms,
@@ -547,14 +678,10 @@ fn observe(
             snapshot_lock_wait_ms = timings.snapshot_lock_wait_ms,
             driver_timestamp_available = frame.meta.driver_timestamp.is_some(),
             driver_timestamp_unchanged,
-            preview_requested,
-            preview_enqueued,
-            preview_error = timings.preview_error,
             decode_ms = timings.decode_ms,
             preprocess_ms = timings.preprocess_ms,
             inference_ms = timings.inference_ms,
             postprocess_ms = timings.postprocess_ms,
-            preview_dispatch_ms = timings.preview_ms,
             skipped_capture_frames = skipped,
             pipeline_ms = timings.pipeline_ms,
             iteration_ms = timings.iteration_ms,
@@ -564,21 +691,42 @@ fn observe(
             target_interval_ms = config.sample_interval.as_millis() as u64,
             "completed sampled frame"
         );
+        let current_preview = preview_enabled.load(Ordering::Acquire);
+        if current_preview != window_preview {
+            stats.report(
+                "preview changed",
+                config.sample_interval.as_millis() as u64,
+                window_preview,
+                config.model_input_side,
+            );
+            window_preview = current_preview;
+        }
         stats.record(timings);
         stats.report_if_due(
             config.sample_interval.as_millis() as u64,
-            preview_enabled.load(Ordering::Relaxed),
+            window_preview,
             config.model_input_side,
         );
-        match stop_rx.recv_timeout(remaining) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+        // Observe disconnection promptly even with a 60-second analysis period.
+        let deadline = Instant::now() + remaining;
+        loop {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            match stop_rx.recv_timeout(wait) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break 'monitor,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            capture_worker.check_health()?;
         }
     }
     stats.report(
         "stopped",
         config.sample_interval.as_millis() as u64,
-        preview_enabled.load(Ordering::Relaxed),
+        window_preview,
         config.model_input_side,
     );
     Ok(())
@@ -597,12 +745,48 @@ mod tests {
     }
 
     #[test]
+    fn stale_camera_state_is_masked_even_in_slow_mode() {
+        let monitor = Monitor::new();
+        {
+            let mut s = monitor.snapshot.lock().unwrap();
+            s.phase = MonitorPhase::Running;
+            s.interval_ms = 60000;
+            s.capture_at = Some(Instant::now() - Duration::from_secs(3));
+            s.presence = Presence::FacePresent;
+            s.best_confidence = Some(0.99);
+            s.face_count = Some(1);
+            s.activity_state = ActivityState::Working;
+        }
+        let status = monitor.snapshot();
+        assert_eq!(status.presence, Presence::Unknown);
+        assert!(status.face_count.is_none());
+        assert!(status.best_confidence.is_none());
+        assert_eq!(status.activity_state, ActivityState::Unknown);
+    }
+
+    #[test]
+    fn exact_preview_is_opt_in_and_cannot_survive_stop() {
+        let m = Monitor::new();
+        m.snapshot.lock().unwrap().phase = MonitorPhase::Running;
+        let old = Instant::now();
+        m.set_preview_mode(true, true);
+        let s = m.snapshot();
+        assert!(s.analyzed_preview && s.preview_started_at.is_some_and(|since| since >= old));
+        m.stop().unwrap();
+        let s = m.snapshot();
+        assert!(!s.analyzed_preview && !s.preview_enabled && s.preview_started_at.is_none());
+    }
+
+    #[test]
     fn sampling_bounds_are_enforced() {
         let mut config = MonitorConfig {
             camera_index: 1,
             sample_interval: Duration::from_millis(250),
             model_input_side: 320,
             model_path: PathBuf::from("models/yunet.onnx"),
+            embedded_model: None,
+            input_enabled: false,
+            camera_name: None,
         };
         assert!(config.validate().is_ok());
         config.sample_interval = Duration::ZERO;
@@ -623,6 +807,7 @@ mod tests {
         let monitor = Monitor::new();
         assert!(monitor.preview(0).is_none());
         monitor.set_preview_enabled(true);
+        assert!(!monitor.preview_enabled.load(Ordering::Acquire));
         assert!(monitor.preview(0).is_none());
         monitor.set_preview_enabled(false);
         assert!(monitor.preview(0).is_none());
@@ -631,6 +816,7 @@ mod tests {
     #[test]
     fn stop_revokes_preview_even_when_no_worker_is_active() {
         let monitor = Monitor::new();
+        monitor.snapshot.lock().unwrap().phase = MonitorPhase::Running;
         monitor.set_preview_enabled(true);
         assert!(monitor.preview_enabled.load(Ordering::Acquire));
         monitor.stop().unwrap();

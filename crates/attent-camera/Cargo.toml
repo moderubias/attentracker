@@ -9,3 +9,7 @@ nokhwa.workspace = true
 image.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same V4L2 stream backend as Nokhwa, with a bounded wait for the next frame.
+v4l = "0.14"

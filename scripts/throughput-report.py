@@ -2,6 +2,8 @@
 """Aggregate Attentracker's numerical monitor_window logs (no frame data)."""
 
 import argparse
+import math
+import sys
 from collections import defaultdict
 from pathlib import Path
 import re
@@ -16,6 +18,7 @@ def main() -> None:
 
     grouped = defaultdict(lambda: {"frames": 0, "elapsed": 0.0, "inference_ms": 0.0,
                                   "pipeline_ms": 0.0, "windows": 0})
+    skipped = 0
     for path in args.logs:
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
@@ -30,17 +33,25 @@ def main() -> None:
                         fields.get("preview_enabled", "unknown"),
                         fields.get("target_interval_ms", "unknown"),
                     )
-                    if frames <= 0 or elapsed <= 0:
-                        continue
-                    group = grouped[key]
-                    group["frames"] += frames
-                    group["elapsed"] += elapsed
-                    group["inference_ms"] += float(fields["inference_avg_ms"]) * frames
-                    group["pipeline_ms"] += float(fields["pipeline_avg_ms"]) * frames
-                    group["windows"] += 1
-                except (KeyError, ValueError):
+                    inference = float(fields["inference_avg_ms"])
+                    pipeline = float(fields["pipeline_avg_ms"])
+                    if frames <= 0 or elapsed <= 0 or not all(
+                        math.isfinite(value) and value >= 0
+                        for value in (elapsed, inference * frames, pipeline * frames)
+                    ):
+                        raise ValueError("invalid performance sample")
+                except (KeyError, ValueError, OverflowError):
+                    skipped += 1
                     continue
+                group = grouped[key]
+                group["frames"] += frames
+                group["elapsed"] += elapsed
+                group["inference_ms"] += inference * frames
+                group["pipeline_ms"] += pipeline * frames
+                group["windows"] += 1
 
+    if skipped:
+        print(f"Skipped {skipped} invalid performance windows", file=sys.stderr)
     if not grouped:
         parser.exit(1, "No usable monitor_window observations found in supplied logs.\n")
     print(f'{"Input":>7} {"Preview":>8} {"Period":>8} {"Frames":>8} '

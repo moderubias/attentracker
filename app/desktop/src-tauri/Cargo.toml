@@ -9,11 +9,13 @@ build = "build.rs"
 [workspace]
 
 [build-dependencies]
+sha2 = "0.10"
 tauri-build = { version = "2", features = [] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+attent-camera = { path = "../../../crates/attent-camera" }
+tauri = { version = "2", features = ["tray-icon"] }
 attent-core = { path = "../../../crates/attent-core" }
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }

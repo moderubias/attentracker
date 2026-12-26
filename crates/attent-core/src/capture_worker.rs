@@ -48,10 +48,12 @@ impl CaptureWorker {
     pub(crate) fn spawn(
         index: CameraIndex,
         requested: CameraFormat,
+        interval: Duration,
         preview_sender: SyncSender<PreviewJob>,
         preview_enabled: Arc<AtomicBool>,
         generation: Arc<AtomicU64>,
         detections: SharedDetections,
+        status: Arc<Mutex<crate::MonitorSnapshot>>,
     ) -> Result<Self> {
         let shared = Arc::new((Mutex::new(LatestFrame::default()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -69,6 +71,9 @@ impl CaptureWorker {
                         negotiated_format = ?camera.format(),
                         "independent camera worker initialized"
                     );
+                    // Keep preview smooth, but avoid decoding every raw frame at low analysis rates.
+                    let decode_period = (interval / 2).min(Duration::from_millis(500));
+                    let mut last_decode = None::<Instant>;
                     let mut last_preview = None::<Instant>;
                     let mut window_start = Instant::now();
                     let mut window_frames = 0_u64;
@@ -78,8 +83,25 @@ impl CaptureWorker {
                         if stopped.load(Ordering::Acquire) {
                             break;
                         }
-                        let frame = Arc::new(camera.capture()?);
+                        let due = last_decode.is_none_or(|at| at.elapsed() >= decode_period)
+                            || preview_enabled.load(Ordering::Acquire);
+                        let sample = camera.read(due)?;
                         window_frames += 1;
+                        let Some(decoded) = sample else { continue };
+                        last_decode = Some(Instant::now());
+                        let frame = Arc::new(decoded);
+                        let live_generation = {
+                            let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+                            state.capture_at = Some(frame.meta.received_tick);
+                            if state.phase == crate::MonitorPhase::Starting {
+                                state.phase = crate::MonitorPhase::Running;
+                            }
+                            (!state.analyzed_preview
+                                && preview_enabled.load(Ordering::Acquire)
+                                && state.preview_started_at.is_some_and(|start| frame.meta.received_tick >= start))
+                                .then(|| generation.load(Ordering::Acquire))
+                        };
+
                         // A single retained frame; slow inference skips old frames.
                         {
                             let (slot, wake) = &*latest;
@@ -88,7 +110,7 @@ impl CaptureWorker {
                             wake.notify_all();
                         }
 
-                        if preview_enabled.load(Ordering::Acquire)
+                        if let Some(live_generation) = live_generation
                             && last_preview.is_none_or(|previous| previous.elapsed() >= PREVIEW_PERIOD)
                         {
                             last_preview = Some(Instant::now());
@@ -113,11 +135,14 @@ impl CaptureWorker {
                                 faces,
                                 detection_sequence,
                                 detection_age_ms,
-                                generation: generation.load(Ordering::Acquire),
+                                generation: live_generation,
                             };
                             match PreviewWorker::submit(&preview_sender, job) {
                                 Ok(SubmitResult::Queued) => preview_queued += 1,
-                                Ok(SubmitResult::Full) => preview_dropped += 1,
+                                Ok(SubmitResult::Full) => {
+                                    preview_dropped += 1;
+                                    status.lock().unwrap_or_else(|e| e.into_inner()).session.dropped_previews += 1;
+                                }
                                 Err(err) => {
                                     warn!(target: "attent_core::capture",
                                         error = %err, "preview encoder disconnected");
@@ -158,7 +183,27 @@ impl CaptureWorker {
                 state.finished = true;
                 wake.notify_all();
             })?;
-        Ok(Self { shared, stop, handle: Some(handle) })
+        Ok(Self {
+            shared,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn check_health(&self) -> Result<()> {
+        let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.error {
+            bail!("camera producer failed: {err}");
+        }
+        if state.finished
+            || self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished())
+        {
+            bail!("camera producer stopped unexpectedly");
+        }
+        Ok(())
     }
 
     /// Wait for a frame newer than the last analyzed one. This intentionally
@@ -170,10 +215,15 @@ impl CaptureWorker {
     ) -> Result<Option<Arc<CapturedFrame>>> {
         let (slot, wake) = &*self.shared;
         let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if state.frame.as_ref().is_none_or(|f| f.meta.sequence <= after_sequence)
-            && state.error.is_none() && !state.finished
+        if state
+            .frame
+            .as_ref()
+            .is_none_or(|f| f.meta.sequence <= after_sequence)
+            && state.error.is_none()
+            && !state.finished
         {
-            let (next, _) = wake.wait_timeout(state, timeout)
+            let (next, _) = wake
+                .wait_timeout(state, timeout)
                 .unwrap_or_else(|e| e.into_inner());
             state = next;
         }
@@ -185,7 +235,12 @@ impl CaptureWorker {
                 return Ok(Some(Arc::clone(frame)));
             }
         }
-        if state.finished {
+        if state.finished
+            || self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished())
+        {
             return Err(anyhow!("camera producer stopped unexpectedly"));
         }
         Ok(None)

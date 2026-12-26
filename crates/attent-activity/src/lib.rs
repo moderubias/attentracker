@@ -4,8 +4,11 @@
 //! correlation of one consistently visible face and recent OS input activity.
 //! Face detection can miss individual frames, so changes are debounced.
 
-use std::time::{Duration, Instant};
+mod temporal;
+pub use temporal::TemporalClassifier;
+
 use serde::Serialize;
+use std::time::{Duration, Instant};
 
 const AWAY_AFTER: Duration = Duration::from_secs(8);
 const FACE_LOSS_GRACE: Duration = Duration::from_millis(750);
@@ -45,12 +48,17 @@ pub struct ActivityClassifier {
 }
 
 impl ActivityClassifier {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// `face_count=None` means invalid/unavailable camera evidence.
     /// A face present is not necessarily the owner of the computer.
     pub fn observe(
-        &mut self, now: Instant, face_count: Option<usize>, input: InputEvidence,
+        &mut self,
+        now: Instant,
+        face_count: Option<usize>,
+        input: InputEvidence,
     ) -> ActivityState {
         let next = match face_count {
             None => {
@@ -67,7 +75,13 @@ impl ActivityClassifier {
                 } else if elapsed < FACE_LOSS_GRACE {
                     // Keep previous face confirmation through a brief miss.
                     // This prevents Working -> Unknown -> Working flicker.
-                    self.state
+                    match (self.state, input.idle_for) {
+                        (ActivityState::Working, Some(age)) if age < WORKING_EXIT_IDLE => {
+                            self.state
+                        }
+                        (ActivityState::Idling, Some(age)) if age >= IDLING_AFTER => self.state,
+                        _ => ActivityState::Unknown,
+                    }
                 } else {
                     self.present_since = None;
                     ActivityState::Unknown
@@ -115,7 +129,9 @@ mod tests {
     use super::*;
 
     fn idle(seconds: u64) -> InputEvidence {
-        InputEvidence { idle_for: Some(Duration::from_secs(seconds)) }
+        InputEvidence {
+            idle_for: Some(Duration::from_secs(seconds)),
+        }
     }
 
     #[test]
@@ -124,8 +140,14 @@ mod tests {
         let mut c = ActivityClassifier::new();
         let none = InputEvidence::default();
         assert_eq!(c.observe(at, Some(0), none), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_secs(7), Some(0), none), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_secs(8), Some(0), none), ActivityState::Away);
+        assert_eq!(
+            c.observe(at + Duration::from_secs(7), Some(0), none),
+            ActivityState::Unknown
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_secs(8), Some(0), none),
+            ActivityState::Away
+        );
     }
 
     #[test]
@@ -133,10 +155,22 @@ mod tests {
         let at = Instant::now();
         let mut c = ActivityClassifier::new();
         assert_eq!(c.observe(at, Some(1), idle(0)), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_millis(500), Some(1), idle(0)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_millis(550), Some(0), idle(0)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_millis(650), Some(1), idle(0)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_millis(1100), Some(1), idle(0)), ActivityState::Working);
+        assert_eq!(
+            c.observe(at + Duration::from_millis(500), Some(1), idle(0)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(550), Some(0), idle(0)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(650), Some(1), idle(0)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(1100), Some(1), idle(0)),
+            ActivityState::Working
+        );
     }
 
     #[test]
@@ -145,9 +179,18 @@ mod tests {
         let mut c = ActivityClassifier::new();
         c.observe(at, Some(1), idle(0));
         c.observe(at + Duration::from_millis(500), Some(1), idle(0));
-        assert_eq!(c.observe(at + Duration::from_secs(1), Some(0), idle(1)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_secs(2), Some(0), idle(2)), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_secs(9), Some(0), idle(9)), ActivityState::Away);
+        assert_eq!(
+            c.observe(at + Duration::from_secs(1), Some(0), idle(1)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_secs(2), Some(0), idle(2)),
+            ActivityState::Unknown
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_secs(9), Some(0), idle(9)),
+            ActivityState::Away
+        );
     }
 
     #[test]
@@ -156,11 +199,34 @@ mod tests {
         let mut c = ActivityClassifier::new();
         let none = InputEvidence::default();
         c.observe(at, Some(0), none);
-        assert_eq!(c.observe(at + Duration::from_secs(8), Some(0), none), ActivityState::Away);
-        assert_eq!(c.observe(at + Duration::from_secs(9), Some(1), idle(0)), ActivityState::Away);
-        assert_eq!(c.observe(at + Duration::from_secs(9) + Duration::from_millis(100), Some(0), idle(0)), ActivityState::Away);
-        assert_eq!(c.observe(at + Duration::from_secs(10), Some(1), idle(0)), ActivityState::Away);
-        assert_eq!(c.observe(at + Duration::from_secs(10) + Duration::from_millis(500), Some(1), idle(0)), ActivityState::Working);
+        assert_eq!(
+            c.observe(at + Duration::from_secs(8), Some(0), none),
+            ActivityState::Away
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_secs(9), Some(1), idle(0)),
+            ActivityState::Away
+        );
+        assert_eq!(
+            c.observe(
+                at + Duration::from_secs(9) + Duration::from_millis(100),
+                Some(0),
+                idle(0)
+            ),
+            ActivityState::Away
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_secs(10), Some(1), idle(0)),
+            ActivityState::Away
+        );
+        assert_eq!(
+            c.observe(
+                at + Duration::from_secs(10) + Duration::from_millis(500),
+                Some(1),
+                idle(0)
+            ),
+            ActivityState::Working
+        );
     }
 
     #[test]
@@ -169,8 +235,18 @@ mod tests {
         let mut c = ActivityClassifier::new();
         c.observe(at, Some(0), InputEvidence::default());
         c.observe(at + Duration::from_secs(8), Some(0), idle(10));
-        assert_eq!(c.observe(at + Duration::from_secs(9), Some(1), idle(11)), ActivityState::Away);
-        assert_eq!(c.observe(at + Duration::from_secs(9) + Duration::from_millis(500), Some(1), idle(11)), ActivityState::Unknown);
+        assert_eq!(
+            c.observe(at + Duration::from_secs(9), Some(1), idle(11)),
+            ActivityState::Away
+        );
+        assert_eq!(
+            c.observe(
+                at + Duration::from_secs(9) + Duration::from_millis(500),
+                Some(1),
+                idle(11)
+            ),
+            ActivityState::Unknown
+        );
     }
 
     #[test]
@@ -206,7 +282,11 @@ mod tests {
         );
         // Missing input evidence must not silently prolong Working.
         assert_eq!(
-            c.observe(start + Duration::from_secs(7), Some(1), InputEvidence::default()),
+            c.observe(
+                start + Duration::from_secs(7),
+                Some(1),
+                InputEvidence::default()
+            ),
             ActivityState::Unknown
         );
         assert_eq!(
@@ -220,13 +300,38 @@ mod tests {
         let at = Instant::now();
         let mut c = ActivityClassifier::new();
         c.observe(at, Some(1), InputEvidence::default());
-        assert_eq!(c.observe(at + Duration::from_millis(500), Some(1), InputEvidence::default()), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_millis(600), Some(1), idle(0)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_millis(700), Some(1), idle(1)), ActivityState::Working);
-        assert_eq!(c.observe(at + Duration::from_millis(750), Some(1), idle(10)), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_millis(800), Some(1), idle(60)), ActivityState::Idling);
-        assert_eq!(c.observe(at + Duration::from_millis(900), Some(2), idle(0)), ActivityState::Unknown);
-        assert_eq!(c.observe(at + Duration::from_millis(1000), None, idle(0)), ActivityState::Unknown);
+        assert_eq!(
+            c.observe(
+                at + Duration::from_millis(500),
+                Some(1),
+                InputEvidence::default()
+            ),
+            ActivityState::Unknown
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(600), Some(1), idle(0)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(700), Some(1), idle(1)),
+            ActivityState::Working
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(750), Some(1), idle(10)),
+            ActivityState::Unknown
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(800), Some(1), idle(60)),
+            ActivityState::Idling
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(900), Some(2), idle(0)),
+            ActivityState::Unknown
+        );
+        assert_eq!(
+            c.observe(at + Duration::from_millis(1000), None, idle(0)),
+            ActivityState::Unknown
+        );
     }
 }
 
@@ -239,7 +344,13 @@ pub use wayland_idle::InputIdleMonitor;
 pub struct InputIdleMonitor;
 #[cfg(not(target_os = "linux"))]
 impl InputIdleMonitor {
-    pub fn start() -> Self { Self }
-    pub fn idle_for(&self) -> Option<Duration> { None }
-    pub fn source(&self) -> Option<&'static str> { None }
+    pub fn start() -> Self {
+        Self
+    }
+    pub fn idle_for(&self) -> Option<Duration> {
+        None
+    }
+    pub fn source(&self) -> Option<&'static str> {
+        None
+    }
 }

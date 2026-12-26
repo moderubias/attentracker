@@ -2,12 +2,15 @@
 
 use std::{
     path::PathBuf,
-    sync::{Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use attent_core::{FramePreview, Monitor, MonitorConfig, MonitorPhase, MonitorSnapshot};
-use tauri::State;
+use tauri::{Manager, State};
 use tracing::{error, info, trace, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -29,13 +32,15 @@ fn check_status_progress(snapshot: &MonitorSnapshot) {
         return;
     }
     let expected_interval_ms = EXPECTED_INTERVAL_MS.load(Ordering::Relaxed);
-    let adaptive_threshold = STALL_THRESHOLD.max(
-        Duration::from_millis(expected_interval_ms.saturating_mul(3)),
-    );
+    let adaptive_threshold = STALL_THRESHOLD.max(Duration::from_millis(
+        expected_interval_ms.saturating_mul(3),
+    ));
     match guard.as_mut() {
         Some(previous) if previous.frames == snapshot.frames_analyzed => {
             if previous.last_progress.elapsed() >= adaptive_threshold
-                && previous.last_warning.is_none_or(|t| t.elapsed() >= STALL_THRESHOLD)
+                && previous
+                    .last_warning
+                    .is_none_or(|t| t.elapsed() >= STALL_THRESHOLD)
             {
                 previous.last_warning = Some(Instant::now());
                 warn!(
@@ -120,37 +125,51 @@ fn monitor_status(monitor: State<'_, Monitor>) -> MonitorSnapshot {
     snapshot
 }
 
-/// The OpenCV 2026may dynamic graph is very slow at 640px with Tract on
-/// some CPUs. Prefer the original fixed graph for that mode, without
-/// modifying the explicit dynamic model selection for 160/320px.
-fn select_model_path_for_side(
+const FIXED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yunet.onnx"));
+const DYNAMIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yunet-dynamic.onnx"));
+
+fn select_model(
     side: u32,
-    configured: Option<PathBuf>,
-    local_fixed: &std::path::Path,
-    local_dynamic: &std::path::Path,
-) -> PathBuf {
-    if side == 640 {
-        if let Some(ref candidate) = configured {
-            if candidate.file_name() == Some(std::ffi::OsStr::new("yunet-dynamic.onnx")) {
-                let sibling = candidate.with_file_name("yunet.onnx");
-                if sibling.is_file() {
-                    return sibling;
-                }
-            }
-        } else if local_fixed.is_file() {
-            return local_fixed.to_path_buf();
-        }
+    custom: Option<PathBuf>,
+) -> Result<(PathBuf, Option<&'static [u8]>), String> {
+    if !matches!(side, 160 | 320 | 640) {
+        return Err("Unsupported YuNet input".into());
     }
-    configured.unwrap_or_else(|| {
-        if local_dynamic.is_file() {
-            local_dynamic.to_path_buf()
-        } else if local_fixed.is_file() {
-            local_fixed.to_path_buf()
-        } else {
-            // Retain source-checkout fallback used in the developer workflow.
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../models/yunet.onnx")
+    if let Some(path) = custom {
+        if !path.is_file() {
+            return Err("YuNet: ATTENT_MODEL_PATH is not a file".into());
         }
+        return Ok((path, None));
+    }
+    if side == 640 {
+        return Ok(("embedded/yunet.onnx".into(), Some(FIXED)));
+    }
+    if DYNAMIC.is_empty() {
+        return Err("YuNet: this build supports 640 px only".into());
+    }
+    Ok(("embedded/yunet-dynamic.onnx".into(), Some(DYNAMIC)))
+}
+
+#[tauri::command]
+fn model_sizes() -> Vec<u32> {
+    if DYNAMIC.is_empty() && std::env::var_os("ATTENT_MODEL_PATH").is_none() {
+        vec![640]
+    } else {
+        vec![160, 320, 640]
+    }
+}
+
+#[tauri::command]
+async fn camera_devices() -> Result<Vec<(u32, String)>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let devices = attent_camera::AttentCamera::devices().map_err(|e| e.to_string())?;
+        Ok(devices
+            .into_iter()
+            .filter_map(|d| Some((d.index().as_index().ok()?, d.human_name())))
+            .collect())
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -158,19 +177,18 @@ fn start_monitor(
     camera_index: u32,
     interval_ms: u64,
     model_input_side: u32,
+    input_enabled: bool,
+    camera_name: Option<String>,
     monitor: State<'_, Monitor>,
 ) -> Result<(), String> {
-    // A remote-built binary must not depend on the build host's source path.
-    let local_fixed = std::path::Path::new("models/yunet.onnx");
-    let local_dynamic = std::path::Path::new("models/yunet-dynamic.onnx");
-    let configured = std::env::var_os("ATTENT_MODEL_PATH").map(PathBuf::from);
-    let model_path = select_model_path_for_side(
-        model_input_side, configured, local_fixed, local_dynamic
-    );
+    let (model_path, embedded_model) = select_model(
+        model_input_side,
+        std::env::var_os("ATTENT_MODEL_PATH").map(PathBuf::from),
+    )?;
     info!(
         target: "attentracker_desktop::ipc",
         model_input_side,
-        model_path = %model_path.display(),
+        embedded = embedded_model.is_some(),
         "selected ONNX model"
     );
     info!(
@@ -185,11 +203,14 @@ fn start_monitor(
         sample_interval: Duration::from_millis(interval_ms),
         model_input_side,
         model_path,
+        embedded_model,
+        input_enabled,
+        camera_name,
     }) {
         Ok(()) => {
             EXPECTED_INTERVAL_MS.store(interval_ms, Ordering::Relaxed);
             Ok(())
-        },
+        }
         Err(err) => {
             error!(target: "attentracker_desktop::ipc", error = %err, "start command failed");
             Err(err.to_string())
@@ -208,8 +229,8 @@ fn stop_monitor(monitor: State<'_, Monitor>) -> Result<(), String> {
 
 /// Camera images leave the Rust worker only after an explicit UI opt-in.
 #[tauri::command]
-fn set_preview_enabled(enabled: bool, monitor: State<'_, Monitor>) {
-    monitor.set_preview_enabled(enabled);
+fn set_preview_enabled(enabled: bool, analyzed: Option<bool>, monitor: State<'_, Monitor>) {
+    monitor.set_preview_mode(enabled, analyzed.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -232,11 +253,107 @@ fn monitor_preview(after_sequence: u64, monitor: State<'_, Monitor>) -> Option<F
     image
 }
 
+#[tauri::command]
+fn set_tray(app: tauri::AppHandle, enabled: bool, russian: bool) -> Result<(), String> {
+    const ID: &str = "attentracker";
+    if !enabled {
+        app.remove_tray_by_id(ID);
+        return Ok(());
+    }
+    if app.tray_by_id(ID).is_some() {
+        return Ok(());
+    }
+    let menu = tauri::menu::MenuBuilder::new(&app)
+        .text(
+            "show",
+            if russian {
+                "Открыть Attentracker"
+            } else {
+                "Open Attentracker"
+            },
+        )
+        .text(
+            "stop",
+            if russian {
+                "Остановить камеру"
+            } else {
+                "Stop camera"
+            },
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let icon = app
+        .default_window_icon()
+        .ok_or("Missing application icon")?
+        .clone();
+    tauri::tray::TrayIconBuilder::with_id(ID)
+        .icon(icon)
+        .menu(&menu)
+        .tooltip("Attentracker")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryRow {
+    ended: u64,
+    elapsed_ms: u64,
+    one_ms: u64,
+    multiple_ms: u64,
+    absent_ms: u64,
+    unknown_ms: u64,
+    input_ms: u64,
+}
+
+#[tauri::command]
+fn export_csv(app: tauri::AppHandle, rows: Vec<SummaryRow>) -> Result<String, String> {
+    use std::{fs::OpenOptions, io::Write, time::SystemTime};
+    if rows.is_empty() || rows.len() > 100 {
+        return Err("Invalid summary count".into());
+    }
+    let id = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis();
+    let name = format!("attentracker-{id}.csv");
+    let path = app
+        .path()
+        .download_dir()
+        .map_err(|e| e.to_string())?
+        .join(&name);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    let mut contents =
+        String::from("endUnixMs,elapsedMs,oneMs,multipleMs,absentMs,unknownMs,inputMs\r\n");
+    for r in rows {
+        contents.push_str(&format!(
+            "{},{},{},{},{},{},{}\r\n",
+            r.ended, r.elapsed_ms, r.one_ms, r.multiple_ms, r.absent_ms, r.unknown_ms, r.input_ms
+        ));
+    }
+    if let Err(e) = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.to_string());
+    }
+    Ok(name)
+}
+
 fn main() {
     // By default log lifecycle and 5-second aggregates, without per-frame spam.
     // RUST_LOG=attent_core=debug,attent_model=trace,... enables deeper diagnostics.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("warn,attentracker_desktop=info,attent_core=info,attent_camera=info,attent_model=info")
+        EnvFilter::new(
+            "warn,attentracker_desktop=info,attent_core=info,attent_camera=info,attent_model=info",
+        )
     });
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -255,8 +372,37 @@ fn main() {
     );
     tauri::Builder::default()
         .manage(Monitor::new())
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "stop" => {
+                let _ = app.state::<Monitor>().stop();
+            }
+            "show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            _ => {}
+        })
+        .on_window_event(|window, event| {
+            let monitor = window.state::<Monitor>();
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    let _ = monitor.stop();
+                }
+                tauri::WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+                    monitor.set_preview_enabled(false)
+                }
+                _ => {}
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             monitor_status,
+            camera_devices,
+            model_sizes,
+            set_tray,
+            export_csv,
             start_monitor,
             stop_monitor,
             set_preview_enabled,
@@ -272,36 +418,31 @@ mod model_path_tests {
     use super::*;
 
     #[test]
-    fn dynamic_model_is_preserved_at_320() {
-        let selected = select_model_path_for_side(
-            320,
-            Some(PathBuf::from("/models/yunet-dynamic.onnx")),
-            std::path::Path::new("/models/yunet.onnx"),
-            std::path::Path::new("/models/yunet-dynamic.onnx"),
+    fn embedded_models_do_not_depend_on_cwd() {
+        assert_eq!(
+            select_model(640, None).unwrap().1.unwrap().len(),
+            FIXED.len()
         );
-        assert_eq!(selected, PathBuf::from("/models/yunet-dynamic.onnx"));
+        for side in [160, 320] {
+            let result = select_model(side, None);
+            assert_eq!(result.is_err(), DYNAMIC.is_empty());
+            if let Ok((_, bytes)) = result {
+                assert_eq!(bytes.unwrap().len(), DYNAMIC.len());
+            }
+        }
+        assert!(select_model(0, None).is_err());
     }
-
     #[test]
-    fn custom_model_path_is_preserved_at_640() {
-        let selected = select_model_path_for_side(
-            640,
-            Some(PathBuf::from("/models/custom-experiment.onnx")),
-            std::path::Path::new("/models/yunet.onnx"),
-            std::path::Path::new("/models/yunet-dynamic.onnx"),
-        );
-        assert_eq!(selected, PathBuf::from("/models/custom-experiment.onnx"));
+    fn explicit_model_is_respected() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../models/yunet.onnx");
+        assert_eq!(select_model(640, Some(path.clone())).unwrap(), (path, None));
     }
-
     #[test]
-    fn known_checked_in_fixed_model_is_preferred_at_640() {
-        let fixed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../models/yunet.onnx");
-        assert!(fixed.is_file());
-        let dynamic = fixed.with_file_name("yunet-dynamic.onnx");
-        let selected = select_model_path_for_side(
-            640, Some(dynamic), &fixed, &fixed.with_file_name("yunet-dynamic.onnx")
+    fn missing_override_is_actionable() {
+        assert!(
+            select_model(320, Some(PathBuf::new()))
+                .unwrap_err()
+                .contains("ATTENT_MODEL_PATH")
         );
-        assert_eq!(selected, fixed);
     }
 }

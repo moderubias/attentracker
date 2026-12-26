@@ -4,7 +4,11 @@ use anyhow::Result;
 use attent_camera::CapturedFrame;
 use attent_model::FaceDetection;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::{FilterType, resize}};
+use image::{
+    ExtendedColorType,
+    codecs::jpeg::JpegEncoder,
+    imageops::{FilterType, resize},
+};
 use serde::Serialize;
 
 const MAX_PREVIEW_WIDTH: u32 = 640;
@@ -21,7 +25,7 @@ pub struct FaceOverlay {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FramePreview {
-    /// Sequence number of the same frame used to calculate the overlays.
+    /// Sequence number of the displayed image. See detection_sequence for the overlay.
     pub sequence: u64,
     /// Original image dimensions. Overlays are expressed in these coordinates.
     pub width: u32,
@@ -53,7 +57,8 @@ pub fn encode_preview_rgb(
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY);
         if width > MAX_PREVIEW_WIDTH {
             let scaled_height = ((height as u64 * MAX_PREVIEW_WIDTH as u64 + width as u64 / 2)
-                / width as u64).max(1) as u32;
+                / width as u64)
+                .max(1) as u32;
             let scaled = resize(rgb, MAX_PREVIEW_WIDTH, scaled_height, FilterType::Triangle);
             encoder.encode(
                 scaled.as_raw(),

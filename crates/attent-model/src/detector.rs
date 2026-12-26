@@ -63,7 +63,10 @@ impl YuNetDetector {
     pub fn detect(&self, output: &YuNetOutput) -> Result<Vec<FaceDetection>> {
         let geo = output.transform;
         let side = geo.input_side as usize;
-        ensure!(matches!(side, 160 | 320 | 640), "unsupported YuNet input side: {side}");
+        ensure!(
+            matches!(side, 160 | 320 | 640),
+            "unsupported YuNet input side: {side}"
+        );
         ensure!(geo.source_width > 0 && geo.source_height > 0);
         ensure!(geo.resized_width > 0 && geo.resized_height > 0);
         ensure!(output.tensors.len() == 12, "YuNet must return 12 tensors");
@@ -115,6 +118,17 @@ impl YuNetDetector {
                 let h = b[3].exp() * step;
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if !rect.iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+                    invalid_boxes += 1;
+                    continue;
+                }
+
+                // Exclude boxes wholly inside letterbox padding before top-k/NMS.
+                // Otherwise a high-scoring invisible box can suppress a real face.
+                if rect[0] + w <= geo.pad_left as f32
+                    || rect[1] + h <= geo.pad_top as f32
+                    || rect[0] >= geo.pad_left as f32 + geo.resized_width as f32
+                    || rect[1] >= geo.pad_top as f32 + geo.resized_height as f32
+                {
                     invalid_boxes += 1;
                     continue;
                 }
@@ -278,6 +292,24 @@ mod tests {
     }
 
     #[test]
+    fn padded_regions_do_not_consume_the_detection_budget() {
+        let mut output = mock_output();
+        for (row, score) in [(0, 1.0), (20, 0.81)] {
+            let idx = row * 80 + 5;
+            output.tensors[0].values[idx] = score;
+            output.tensors[3].values[idx] = 1.0;
+        }
+        let detector = YuNetDetector::new(DetectorConfig {
+            top_k: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let faces = detector.detect(&output).unwrap();
+        assert_eq!(faces.len(), 1);
+        assert!((faces[0].confidence - 0.9).abs() < 0.001);
+    }
+
+    #[test]
     fn decoding_restores_source_coordinates_and_landmarks() {
         let mut output = mock_output();
         let idx = 20 * 80 + 5; // stride=8, row=20, col=5
@@ -338,10 +370,15 @@ mod tests {
         output.tensors[0].values[idx] = 1.0;
         output.tensors[3].values[idx] = 1.0;
         output.tensors[6].values[idx * 4..idx * 4 + 4].copy_from_slice(&[
-            0.5, 0.5, 2.0_f32.ln(), 2.0_f32.ln(),
+            0.5,
+            0.5,
+            2.0_f32.ln(),
+            2.0_f32.ln(),
         ]);
         let faces = YuNetDetector::new(DetectorConfig::default())
-            .unwrap().detect(&output).unwrap();
+            .unwrap()
+            .detect(&output)
+            .unwrap();
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].bbox, [72.0, 72.0, 32.0, 32.0]);
     }

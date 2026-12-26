@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+kernix.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
