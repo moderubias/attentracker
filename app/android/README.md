@@ -11,3 +11,9 @@ bash scripts/build-android.sh
 ```
 
 The release APK in `app/android/app/build/outputs/apk/release` is unsigned until the tag workflow aligns and signs it. The signing key is never part of the checkout. Use only a verified release when installing a public build.
+
+## Release certificate
+
+The SHA-256 of the public APK signing certificate is
+`990b3baea700f4d91a41cbd5bbabeb259efcc61266098ee9c2b30141d128c929`.
+Use `apksigner verify --print-certs Attentracker-Android.apk` to check the signer. Each APK has a separate file hash listed in SHA256SUMS.

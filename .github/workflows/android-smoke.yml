@@ -1,0 +1,72 @@
+name: Android release smoke test
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        default: v0.2.0
+        required: true
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools build-tools;35.0.0 emulator system-images;android-35;google_apis;x86_64'
+      - name: Fetch and authenticate the published APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p Attentracker-Android.apk -p SHA256SUMS
+          grep '  Attentracker-Android.apk$' SHA256SUMS | sha256sum -c -
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs Attentracker-Android.apk | grep -F 'certificate SHA-256 digest: 990b3baea700f4d91a41cbd5bbabeb259efcc61266098ee9c2b30141d128c929'
+      - name: Install, start an emulated session, then return to home
+        run: |
+          set -euo pipefail
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          echo no | avdmanager create avd --name test35 --package 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd test35 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -camera-front emulated > emulator.log 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 300 adb wait-for-device
+          for _ in {1..120}; do
+            if adb shell getprop sys.boot_completed | grep -q 1; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb install -g Attentracker-Android.apk
+          adb shell am start -W ro.kiyo.attentracker/.MainActivity
+          sleep 4
+          adb shell uiautomator dump /sdcard/screen.xml
+          adb pull /sdcard/screen.xml .
+          python3 - <<'PY'
+          import re, subprocess, xml.etree.ElementTree as ET
+          node=next(n for n in ET.parse("screen.xml").iter("node") if n.get("class")=="android.widget.Button")
+          x,y,r,b=map(int,re.findall(r'\d+',node.get("bounds")))
+          subprocess.run(["adb","shell","input","tap",str((x+r)//2),str((y+b)//2)],check=True)
+          PY
+          sleep 12
+          adb shell uiautomator dump /sdcard/active.xml
+          adb pull /sdcard/active.xml .
+          grep -Eiq 'text="stop"' active.xml
+          if grep -Fq 'Starting camera' active.xml; then exit 1; fi
+          adb shell input keyevent HOME
+          sleep 2
+          adb shell am start -W ro.kiyo.attentracker/.MainActivity
+          sleep 2
+          adb shell uiautomator dump /sdcard/stopped.xml
+          adb pull /sdcard/stopped.xml .
+          grep -Eiq 'text="new session"' stopped.xml
+      - name: Show app diagnostics
+        if: failure()
+        run: |
+          tail -30 emulator.log || true
+          for f in screen.xml active.xml stopped.xml; do if test -f "$f"; then grep -o 'text="[^"]*"' "$f"; fi; done

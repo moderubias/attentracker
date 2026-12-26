@@ -25,15 +25,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.11.1'
       - uses: dtolnay/rust-toolchain@stable
@@ -68,10 +68,11 @@ jobs:
           unset SIGNING_KEY
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" sign --ks "$key" --ks-key-alias attentracker --ks-pass env:SIGNING_PASSWORD --out artifacts/Attentracker-Android.apk aligned.apk
-          "$tools/apksigner" verify --verbose --print-certs artifacts/Attentracker-Android.apk
+          "$tools/apksigner" verify --verbose --print-certs artifacts/Attentracker-Android.apk | tee "$RUNNER_TEMP/cert.txt"
+          grep -Fq 'certificate SHA-256 digest: 990b3baea700f4d91a41cbd5bbabeb259efcc61266098ee9c2b30141d128c929' "$RUNNER_TEMP/cert.txt"
       - if: "!startsWith(github.ref, 'refs/tags/v')"
         run: mv aligned.apk artifacts/Attentracker-Android-unsigned.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: package-android
           path: artifacts/*.apk
