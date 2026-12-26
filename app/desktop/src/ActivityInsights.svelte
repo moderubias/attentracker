@@ -1,125 +1,83 @@
 <script lang="ts">
-  import { untrack } from "svelte";
-  import {
-    STATES, summarizeHistory, readableMs, historyCsv,
-    type ActivitySample, type TrackedState, type Presence
-  } from "./activity-history";
-
-  type Phase = "stopped" | "starting" | "running" | "stopping" | "error";
-  type Props = {
-    phase: Phase;
-    activityState: TrackedState;
-    presence: Presence;
-    framesAnalyzed: number;
-    lastObservedAtMs: number | null;
-  };
-  let { phase, activityState, presence, framesAnalyzed, lastObservedAtMs }: Props = $props();
-  let samples = $state<ActivitySample[]>([]);
-  let windowMinutes = $state(15);
-  let previousPhase: Phase = "stopped";
-  let lastFrameCount = 0;
-  let lastObservedTime = 0;
-  const stateLabels: Record<TrackedState, string> = {
-    active_working: "Recent input", working: "Possible working",
-    multiple_faces_present: "Multiple faces", idling: "Possible idling",
-    away: "Possibly away", unknown: "Unknown"
-  };
-
-  // Sample the numerical Rust snapshot. No image, key or audio information enters history.
-  $effect(() => {
-    const currentPhase = phase;
-    const sequence = framesAnalyzed;
-    const time = lastObservedAtMs;
-    const state = activityState;
-    const seen = presence;
-    if (currentPhase === "running" && previousPhase !== "running") {
-      samples = [];
-      lastFrameCount = 0;
-      lastObservedTime = 0;
-    }
-    previousPhase = currentPhase;
-    if (currentPhase !== "running" || time == null ||
-        sequence <= lastFrameCount || time <= lastObservedTime) return;
-    lastFrameCount = sequence;
-    lastObservedTime = time;
-    if (Math.abs(Date.now() - time) > 3000) return;
-    const previous = untrack(() => samples);
-    samples = [...previous.filter((item) => item.at >= time - 60 * 60000),
-      { at: time, state, presence: seen }];
-  });
-
-  let summary = $derived(summarizeHistory(samples, windowMinutes, Date.now()));
-  let bars = $derived(summary.bins.map((bin, index) => {
-    let bottom = 82;
-    const segments = STATES.map((state) => {
-      const height = Math.min(72, Math.max(0, bin[state] / summary.binMs * 72));
-      bottom -= height;
-      return { state, y: bottom, height };
-    }).filter((segment) => segment.height > 0);
-    return { x: index * 10 + 1, segments };
-  }));
-
-  function exportCsv() {
-    if (!samples.length) return;
-    const blob = new Blob([historyCsv(samples)], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "attentracker-session-" + new Date().toISOString().replace(/[:.]/g, "-") + ".csv";
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
-  }
+  import { STATES, label, summarizeHistory, type ActivitySample, type TrackedState } from "./activity-history";
+  import { duration, type Session } from "./lib/session";
+  let {session, samples, ru, active, exporting}: {
+    session?: Session; samples: ActivitySample[]; ru:boolean; active:boolean; exporting:()=>void
+  }=$props();
+  let minutes=$state(5);
+  let picked=$state<number|null>(null);
+  let filter=$state<TrackedState|null>(null);
+  const t=(en:string,rus:string)=>ru ? rus : en;
+  const colors=["#9a9fa9","#158674","#51a9b0","#d87635","#9572ba","#4679cb","#b99932","#777c8b"];
+  const end=$derived(samples.at(-1)?.at ?? Date.now());
+  const chart=$derived(summarizeHistory(samples,minutes,end));
+  const totals=$derived(session?.stateMs ?? STATES.map(()=>0));
+  const startTime=$derived(end-minutes*60000);
+  const stamp=(at:number)=>new Date(at).toLocaleTimeString(ru?"ru":"en-GB",{hour12:false});
+  const summary=(i:number)=>stamp(startTime+i*chart.binMs)+" · "+(STATES
+    .filter(state=>chart.bins[i][state]>0)
+    .map(state=>label(state,ru)+" "+(chart.bins[i][state]/1000).toFixed(1)+t(" s"," с"))
+    .join(", ") || t("No samples","Нет замеров"));
 </script>
-
-<section class="panel insights-panel" aria-label="Session activity timeline">
-  <div class="performance-heading insights-header">
-    <div>
-      <p class="eyebrow">02 / Session insights</p>
-      <h2>Observed activity timeline</h2>
-      <p class="insights-description">Provisional camera and OS-derived states, not productivity scores.</p>
+<section class="panel activity">
+  <div class="stage-head">
+    <div><h1>{t("Activity","Активность")}</h1>
+      <p class="stage-sub">{active?t("Current session","Текущая сессия"):t("Last session","Последняя сессия")} · {duration(session?.elapsedMs ?? 0)}</p>
     </div>
-    <div class="insights-actions">
-      <label for="history-range">Range</label>
-      <select id="history-range" bind:value={windowMinutes}>
-        <option value={5}>5 min</option>
-        <option value={15}>15 min</option>
-        <option value={30}>30 min</option>
-        <option value={60}>60 min</option>
-      </select>
-      <button type="button" onclick={exportCsv} disabled={!samples.length}>Export CSV</button>
-      <button type="button" onclick={() => samples = []} disabled={!samples.length}>Clear</button>
-    </div>
+    <button class="quiet-action" disabled={!samples.length} onclick={exporting}>{t("Export timeline","Экспорт CSV")}</button>
   </div>
-  <div class="insights-stats">
-    {#each STATES as state (state)}
-      <div class="insights-stat">
-        <span class="insights-swatch activity-{state}"></span>
-        <div>
-          <p class="small-label">{stateLabels[state]}</p>
-          <p class="insights-duration">{readableMs(summary.totals[state])}</p>
-        </div>
-      </div>
+  <div class="summary-metrics">
+    {#each [[t("Estimated work","Время работы"),totals[1]+totals[2]], [t("Possible phone use","Возможно, телефон"),totals[3]], [t("Possible conversation","Возможный разговор"),totals[5]]] as item}
+      <div><p>{item[0]}</p><strong>{duration(Number(item[1]))}</strong></div>
     {/each}
   </div>
-  <div class="insights-chart">
-    {#if samples.length < 2}
-      <p class="insights-empty">Start monitoring to collect numerical observations. No history is written to disk.</p>
-    {/if}
-    <svg viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="Observed activity states in sixty time buckets">
-      <line x1="0" x2="600" y1="82" y2="82" class="insights-axis"></line>
-      {#each bars as bar, index (index)}
-        {#each bar.segments as segment (segment.state)}
-          <rect x={bar.x} y={segment.y} width="8" height={segment.height} rx="1" class="activity-{segment.state}"></rect>
-        {/each}
-      {/each}
-    </svg>
-    <div class="insights-ticks"><span>{windowMinutes} minutes ago</span><span>Latest available observations</span></div>
+  <div class="range">
+    <h2>{t("Timeline","Хронология")}</h2>
+    {#each [5,15,30,60] as range}
+      <button class="text-btn" aria-pressed={minutes===range} onclick={()=>{minutes=range;picked=null;}}>{range} {t("min","мин")}</button>
+    {/each}
   </div>
-  <p class="insights-note">
-    {readableMs(summary.observedMs)} of adjacent observations classified in this range.
-    Intervals beyond 1.5 s and the final unpaired sample are excluded; missing evidence is not inferred as work.
-    The chart resets on the next session; CSV is exported only on request.
-  </p>
+  {#if samples.length < 2}
+    <p class="stage-sub">{t("Start monitoring to see time by activity. Gaps are left blank.","Начните наблюдение для разбивки времени по занятиям. Пропуски показаны пустыми участками.")}</p>
+  {:else}
+    <div class="bars" role="group" aria-label={t("Activity intervals","Интервалы активности")}>
+      {#each chart.bins as bin,i}
+        <button class:picked={picked===i} aria-label={summary(i)} title={summary(i)}
+          onfocus={()=>picked=i} onpointerenter={()=>picked=i} onclick={()=>picked=i}>
+          {#each STATES as state,j}
+            <span style:background={colors[j]} style:height={100*bin[state]/chart.binMs+"%"} style:opacity={!filter||filter===state?1:0.15}></span>
+          {/each}
+        </button>
+      {/each}
+    </div>
+    <div class="axis"><span>{stamp(startTime)}</span><span>{stamp(end)}</span></div>
+    <p class="bin">{summary(picked ?? 59)}</p>
+  {/if}
+  <div class="legend">
+    {#each STATES as state,i}
+      <button aria-pressed={filter===state} onclick={()=>filter=filter===state?null:state}>
+        <i style:background={colors[i]}></i>{label(state,ru)}<strong>{duration(totals[i])}</strong>
+      </button>
+    {/each}
+  </div>
+  <p class="field-note">{t("Totals cover the whole session. The graph samples the last hour. Select a state to highlight it. Speech or a nearby phone alone cannot prove intent.","Итоги за всю сессию. График показывает замеры за последний час. Выберите состояние для подсветки. Речь и близость телефона не доказывают намерения.")}</p>
 </section>
+<style>
+  .summary-metrics,.legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px}
+  .summary-metrics div{background:var(--paper-2);border-radius:12px;padding:14px}
+  .summary-metrics p{font-size:var(--text-base);color:var(--muted)}
+  strong{font-variant-numeric:tabular-nums}
+  .summary-metrics strong{font-size:var(--text-h2)}
+  .range,.axis{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:20px 0 10px}
+  h2{margin-right:auto}.range button{padding:6px;border-radius:6px;text-decoration:none}
+  .range button[aria-pressed=true]{color:var(--paper);background:var(--ink)}
+  .bars{display:grid;grid-template-columns:repeat(60,1fr);height:124px;gap:1px}
+  .bars button{display:flex;flex-direction:column-reverse;min-width:0;background:var(--paper-2);border:0;padding:0;border-radius:2px}
+  .bars span{display:block;width:100%}.bars button.picked{outline:2px solid var(--ink);z-index:1}
+  .axis{margin:4px 0;color:var(--muted);justify-content:space-between;font-size:var(--text-sm)}
+  .bin{margin:8px 0;font-size:var(--text-base);min-height:1.6em}
+  .legend{margin:14px 0;grid-template-columns:repeat(auto-fit,minmax(min(100%,325px),1fr))}
+  .legend button{display:flex;align-items:center;gap:9px;flex-wrap:wrap;text-align:left;background:transparent;color:inherit;padding:9px;border:1px solid var(--rule);border-radius:8px;font-size:var(--text-base)}
+  .legend button[aria-pressed=true]{border-color:var(--accent);background:var(--paper-2)}
+  .legend strong{margin-left:auto}.legend i{width:12px;height:12px;border-radius:50%}
+</style>

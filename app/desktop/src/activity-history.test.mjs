@@ -32,3 +32,11 @@ test("new observational states are independent in timeline", () => {
   assert.equal(result.totals.active_working, 400);
   assert.equal(result.totals.multiple_faces_present, 400);
 });
+
+test("phone and conversation do not overlap work", () => {
+  const values = [sample(0, "possible_phone_use"), sample(600,"possible_conversation"),sample(1400)];
+  const result = summarizeHistory(values, 5, 1500);
+  assert.equal(result.totals.possible_phone_use, 600);
+  assert.equal(result.totals.possible_conversation, 800);
+  assert.equal(result.totals.working, 0);
+});

@@ -14,3 +14,15 @@ app/desktop/src-tauri/icons/icon.png
 
 # Optional model downloads are external assets, never Git-tracked.
 /models/experimental/
+
+# Local IDE, analysis output, mobile build products and signing material
+.serena/
+app/android/.gradle/
+app/android/**/build/
+app/android/local.properties
+app/android/app/src/main/jniLibs/
+app/desktop/src-tauri/icons/icon.ico
+*.p12
+*.jks
+*.keystore
+*.mobileprovision

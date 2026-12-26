@@ -125,6 +125,35 @@ fn monitor_status(monitor: State<'_, Monitor>) -> MonitorSnapshot {
     snapshot
 }
 
+const PHONE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nanodet.onnx"));
+#[tauri::command]
+fn phone_available() -> bool {
+    !PHONE.is_empty()
+}
+
+#[tauri::command]
+fn open_kiyoro() -> Result<(), String> {
+    // Never pass arbitrary renderer-provided URLs to a shell.
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg("https://kiyo.ro")
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+        .map_err(|e| e.to_string())
+}
+
 const FIXED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yunet.onnx"));
 const DYNAMIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yunet-dynamic.onnx"));
 
@@ -178,9 +207,15 @@ fn start_monitor(
     interval_ms: u64,
     model_input_side: u32,
     input_enabled: bool,
+    microphone_enabled: bool,
+    phone_enabled: bool,
+    reading_enabled: bool,
     camera_name: Option<String>,
     monitor: State<'_, Monitor>,
 ) -> Result<(), String> {
+    if phone_enabled && !phone_available() {
+        return Err("NanoDet model unavailable".into());
+    }
     let (model_path, embedded_model) = select_model(
         model_input_side,
         std::env::var_os("ATTENT_MODEL_PATH").map(PathBuf::from),
@@ -205,6 +240,9 @@ fn start_monitor(
         model_path,
         embedded_model,
         input_enabled,
+        microphone_enabled,
+        reading_enabled,
+        phone_model: phone_enabled.then_some(PHONE),
         camera_name,
     }) {
         Ok(()) => {
@@ -305,14 +343,71 @@ struct SummaryRow {
     absent_ms: u64,
     unknown_ms: u64,
     input_ms: u64,
+    #[serde(default)]
+    state_ms: Option<[u64; 8]>,
 }
 
 #[tauri::command]
 fn export_csv(app: tauri::AppHandle, rows: Vec<SummaryRow>) -> Result<String, String> {
-    use std::{fs::OpenOptions, io::Write, time::SystemTime};
     if rows.is_empty() || rows.len() > 100 {
         return Err("Invalid summary count".into());
     }
+    let mut contents = String::from(
+        "endUnixMs,elapsedMs,oneMs,multipleMs,absentMs,unknownMs,inputMs,unknownActivityMs,activeWorkingMs,workingMs,possiblePhoneUseMs,multipleFacesPresentMs,possibleConversationMs,idlingMs,awayMs\r\n",
+    );
+    for r in rows {
+        let values = r
+            .state_ms
+            .map(|times| times.map(|v| v.to_string()).join(","))
+            .unwrap_or_else(|| ",,,,,,,".to_owned());
+        contents.push_str(&format!(
+            "{},{},{},{},{},{},{},{values}\r\n",
+            r.ended, r.elapsed_ms, r.one_ms, r.multiple_ms, r.absent_ms, r.unknown_ms, r.input_ms
+        ));
+    }
+    write_csv(&app, contents)
+}
+
+#[derive(serde::Deserialize)]
+struct TimelineSample {
+    at: u64,
+    state: String,
+    presence: String,
+}
+
+#[tauri::command]
+fn export_timeline(app: tauri::AppHandle, samples: Vec<TimelineSample>) -> Result<String, String> {
+    if samples.is_empty() || samples.len() > 10000 {
+        return Err("Invalid timeline size".into());
+    }
+    let mut contents = String::from("timeUnixMs,activity_state,presence\r\n");
+    for sample in samples {
+        if !matches!(
+            sample.state.as_str(),
+            "active_working"
+                | "working"
+                | "possible_phone_use"
+                | "multiple_faces_present"
+                | "possible_conversation"
+                | "idling"
+                | "away"
+                | "unknown"
+        ) || !matches!(
+            sample.presence.as_str(),
+            "face_present" | "multiple_faces" | "no_face" | "unknown"
+        ) {
+            return Err("Invalid timeline entry".into());
+        }
+        contents.push_str(&format!(
+            "{},{},{}\r\n",
+            sample.at, sample.state, sample.presence
+        ));
+    }
+    write_csv(&app, contents)
+}
+
+fn write_csv(app: &tauri::AppHandle, contents: String) -> Result<String, String> {
+    use std::{fs::OpenOptions, io::Write, time::SystemTime};
     let id = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -328,14 +423,6 @@ fn export_csv(app: tauri::AppHandle, rows: Vec<SummaryRow>) -> Result<String, St
         .write(true)
         .open(&path)
         .map_err(|e| e.to_string())?;
-    let mut contents =
-        String::from("endUnixMs,elapsedMs,oneMs,multipleMs,absentMs,unknownMs,inputMs\r\n");
-    for r in rows {
-        contents.push_str(&format!(
-            "{},{},{},{},{},{},{}\r\n",
-            r.ended, r.elapsed_ms, r.one_ms, r.multiple_ms, r.absent_ms, r.unknown_ms, r.input_ms
-        ));
-    }
     if let Err(e) = file
         .write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
@@ -401,8 +488,11 @@ fn main() {
             monitor_status,
             camera_devices,
             model_sizes,
+            phone_available,
+            open_kiyoro,
             set_tray,
             export_csv,
+            export_timeline,
             start_monitor,
             stop_monitor,
             set_preview_enabled,

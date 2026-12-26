@@ -1074,3 +1074,33 @@ dd { margin:0; font-weight:650; }
   transition-duration: 0.01ms !important;
   animation-duration: 0.01ms !important;
 }
+
+.kiyoro-link {
+  display: inline-flex; align-items: center; flex: none; line-height: 1.25;
+  text-decoration: none; text-align: right; color: var(--muted);
+  font-size: .75rem; border-radius: 6px; padding: 3px;
+}
+.kiyoro-link b { display: block; color: var(--ink); }
+.kiyoro-link:hover b { text-decoration: underline; }
+.kiyoro-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (max-width: 1030px) {
+  .top-status .privacy-chip,.brand-subtitle { display:none; }
+  .tab { padding-inline: 8px; }
+}
+@media (max-width: 930px) {
+  .top-status { display:none; }
+  .session-label span { display:none; }
+}
+@media (max-width: 760px) {
+  .identity { display:none; }
+  .tabs { width:100%; justify-content: space-between; }
+  .tab,.large .tab { font-size: min(var(--text-base), 1rem); padding-inline: 5px; }
+  .app-footer { flex-wrap:wrap; gap:4px 8px; }
+  .app-footer .session-label { font-size: 13px; }
+  .kiyoro-link { font-size: 11px; margin-left:auto; }
+  .kiyoro-link span { max-width:90px; }
+  .kiyoro-link .kiyoro { width:24px; height:25px; margin:0 0 0 6px; }
+  .app-footer .pause {font-size:14px}
+}
+.large .app-footer { flex-wrap: wrap; }
+.large .kiyoro-link { margin-left:auto; }

@@ -32,49 +32,15 @@ decoupling camera capture; do not assume equivalent FPS until benchmarked.
 
 ## State semantics
 
-| State | Evidence | Interpretation |
-| --- | --- | --- |
-| `Unknown` | Missing/ambiguous signals; multiple faces; no recent OS input evidence | Insufficient evidence |
-| `Away` | No face detected continuously for >=8 seconds | Possibly away, not proof of absence |
-| `Working` | One face and OS input observed within the recent-activity threshold | Possible computer activity, not productivity |
-| `Idling` | One face and OS input idle for >=60 seconds | Possible computer idling |
+See [session insights](session-insights.md) for all eight states and their timings.
+Kernix 0.14 combines previous support with the latest face confidence through a
+linear temporal filter with an explicit 300 ms time constant. Interrupted input
+and gaps do not count as evidence. OS input is optional and disabled by default.
 
-Kernix 0.14 combines previous support with the latest detector score via a
-linear temporal filter. The time constant is 300 ms, minimum support 0.55.
-These are explicit heuristic weights. A gap over 2 s, multiple faces or invalid
-scores reset the filter. Sparse samples cannot confirm continuous absence.
-The optional Wayland observer is off by default.
-
-The activity classifier applies separate entry/exit thresholds: `Working`
-needs a confirmed face plus input-idle evidence below **0.9 seconds** to
-start; once active it persists through brief input gaps until idle reaches
-**5 seconds**. That is intentionally asymmetric to suppress flicker caused
-by Wayland's 1-second `Idled` notifications. The classifier still moves
-to `Unknown` immediately if OS input evidence becomes unavailable, and
-to `Idling` at 60 seconds with a confirmed face. A brief loss of face
-evidence is separately tolerated for 750 ms.
-
-The `Working` state requires an **actual OS input-idle signal**. On Linux
-Wayland, the worker attempts to connect to
-`ext-idle-notify-v1` **version 2** and use
-`get_input_idle_notification`; this reports only `idled` and `resumed`
-transitions and ignores idle inhibitors. It never sees keystrokes, window
-titles, pointers or key content. A 1 s idle event allows an approximate
-input-idle duration. Monitoring starts after pressing **Start** and the
-observer is dropped on Stop, Error or process exit.
-
-If the compositor does not support version 2, or under an unsupported OS,
-the input evidence is unavailable; the UI must report this truthfully.
-`Working` and `Idling` will not be inferred. The face-only `Away`
-heuristic can still operate. The camera does not identify *which* person
-is visible, and the system must not claim such identification.
-
-State changes are logged as `event="activity_transition"` with only
-previous/current provisional states, face count, provider name and the
-elapsed idle duration (if available). No key identities, mouse coordinates,
-window titles or pixels appear in those diagnostic events. The event
-diagnoses transitions; it does not validate whether an inference about
-actual work or physical absence is correct.
+On Wayland, ext-idle-notify-v1 version 2 provides transitions, not key contents.
+X11 uses the screen saver extension. Windows uses GetLastInputInfo, and macOS
+uses the CoreGraphics session idle time. If unsupported, input stays unavailable.
+Reading mode is a separate opt-in based on face geometry.
 
 ## Offloaded build (no Rust compiler on the laptop)
 

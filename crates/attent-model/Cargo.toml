@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image.workspace = true
 tract.workspace = true
 anyhow.workspace = true
 attent-camera.workspace = true

@@ -1,3 +1,4 @@
+use attent_activity::{ActivityState, Durations};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -6,6 +7,9 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub elapsed_ms: u64,
+    pub state_ms: Durations,
+    #[serde(skip)]
+    activity: ActivityState,
     pub one_ms: u64,
     pub multiple_ms: u64,
     pub absent_ms: u64,
@@ -53,11 +57,21 @@ impl Session {
             }
         }
         self.unknown_ms += delta - observed;
+        self.state_ms.accrue(self.activity, delta);
         self.elapsed_ms = elapsed;
     }
 
-    pub fn observe(&mut self, now: Instant, count: usize, input: bool, latency: f64, skipped: u64) {
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        count: usize,
+        input: bool,
+        activity: ActivityState,
+        latency: f64,
+        skipped: u64,
+    ) {
         self.advance(now);
+        self.activity = activity;
         self.evidence = Some((count, input));
         self.skipped_frames += skipped;
         self.window.push_back((now, latency));
@@ -102,9 +116,26 @@ impl Session {
 fn gaps_do_not_count_as_presence() {
     let t = Instant::now();
     let mut s = Session::start(t);
-    s.observe(t + Duration::from_secs(1), 1, true, 3., 0);
-    s.observe(t + Duration::from_secs(11), 2, false, 5., 9);
+    s.observe(
+        t + Duration::from_secs(1),
+        1,
+        true,
+        ActivityState::Working,
+        3.,
+        0,
+    );
+    s.observe(
+        t + Duration::from_secs(11),
+        2,
+        false,
+        ActivityState::MultipleFacesPresent,
+        5.,
+        9,
+    );
     s.advance(t + Duration::from_secs(12));
+    assert_eq!(s.state_ms.elapsed_ms(), s.elapsed_ms);
+    assert_eq!(s.state_ms.work_ms(), 2000);
+    assert_eq!(s.state_ms.get(ActivityState::Unknown), 9000);
     assert_eq!(
         (
             s.one_ms,

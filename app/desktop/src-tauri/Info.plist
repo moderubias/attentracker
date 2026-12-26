@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Attentracker</string>
+  <key>CFBundleDisplayName</key><string>Attentracker</string>
+  <key>CFBundleIdentifier</key><string>ro.kiyo.attentracker</string>
+  <key>CFBundleExecutable</key><string>Attentracker</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>200</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>Attentracker.icns</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>During an active session, analyze face presence and optional phone proximity on this Mac.</string>
+  <key>NSMicrophoneUsageDescription</key><string>When enabled, detect voice activity locally without recording or uploading audio.</string>
+</dict></plist>

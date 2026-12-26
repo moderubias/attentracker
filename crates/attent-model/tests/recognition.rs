@@ -81,3 +81,20 @@ fn finds_faces_in_source_coordinates() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NanoDet"]
+fn phone_model_runs() -> anyhow::Result<()> {
+    let data = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../models/experimental/nanodet-plus-m_320.onnx"
+    ))?;
+    let detector = attent_model::PhoneDetector::from_bytes(&data)?;
+    let face = attent_model::FaceDetection {
+        bbox: [100., 100., 100., 100.],
+        confidence: 0.99,
+        landmarks: [[0.; 2]; 5],
+    };
+    assert_eq!(detector.nearby(&RgbImage::new(320, 320), &face)?, 0.);
+    Ok(())
+}

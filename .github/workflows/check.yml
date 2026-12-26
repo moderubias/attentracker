@@ -18,7 +18,7 @@ jobs:
         with:
           components: rustfmt
       - name: Linux camera dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libclang-dev clang libv4l-dev nasm
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libclang-dev clang libv4l-dev libasound2-dev nasm
       - name: Format sources before compilation
         run: cargo fmt --all
       - name: Fetch checksum-pinned dynamic YuNet for integration tests
@@ -46,14 +46,17 @@ jobs:
       - name: Linux Tauri prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libclang-dev clang libv4l-dev nasm libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf
+          sudo apt-get install -y build-essential pkg-config libclang-dev clang libv4l-dev libasound2-dev nasm libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf
       - name: Verify the embedded dynamic model
         run: bash scripts/fetch-yunet-dynamic.sh
+      - name: Embed NanoDet
+        run: bash scripts/fetch-optional-models.sh nanodet
       - name: Frontend compile
         working-directory: app/desktop
         run: |
           pnpm install --frozen-lockfile
           pnpm build
+          node --test src/activity-history.test.mjs
       - name: Desktop Rust compile (development)
         working-directory: app/desktop/src-tauri
         run: cargo check

@@ -1,5 +1,8 @@
 [package]
 name = "attent-activity"
+description = "Local-first study and work activity estimation with time accounting"
+repository = "https://github.com/moderubias/attentracker"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +14,7 @@ anyhow.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = "2.21"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 libc = "0.2"

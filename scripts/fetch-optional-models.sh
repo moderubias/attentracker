@@ -14,7 +14,7 @@ verify() {
   fi
   if [[ -n "$expected_bytes" ]]; then
     local actual_bytes
-    actual_bytes="$(stat -c '%s' -- "$file")"
+    actual_bytes="$(wc -c < "$file" | tr -d " ")"
     if [[ "$actual_bytes" != "$expected_bytes" ]]; then
       printf 'Size mismatch for %s: got %s, expected %s\n' \
         "$file" "$actual_bytes" "$expected_bytes" >&2
@@ -57,10 +57,10 @@ fetch() {
 }
 
 fetch_nanodet() {
-  # NanoDet upstream v1.0.0-alpha-1: 4,793,615 bytes, no published SHA-256.
+  # NanoDet upstream v1.0.0-alpha-1: release checked against the pinned file digest.
   fetch "nanodet-plus-m_320.onnx" \
     "https://github.com/RangiLyu/nanodet/releases/download/v1.0.0-alpha-1/nanodet-plus-m_320.onnx" \
-    "4793615" ""
+    "4793615" "4f12723cce3d48e47ca92cb925ba74d97a965c069208edca660bbb9f7ce2c610"
 }
 
 fetch_vad() {

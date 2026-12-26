@@ -82,6 +82,18 @@ impl AttentCamera {
     /// Negotiates the nearest decodable format instead of requiring an exact match.
     /// This still requires the device to support the requested pixel encoding.
     pub fn new_preferred(index: CameraIndex, format: CameraFormat) -> Result<Self, NokhwaError> {
+        #[cfg(target_os = "macos")]
+        if !nokhwa::nokhwa_check() {
+            let (send, recv) = std::sync::mpsc::channel();
+            nokhwa::nokhwa_initialize(move |granted| {
+                let _ = send.send(granted);
+            });
+            if !matches!(recv.recv_timeout(Duration::from_secs(60)), Ok(true)) {
+                return Err(NokhwaError::OpenStreamError(
+                    "Camera permission denied".into(),
+                ));
+            }
+        }
         let opened_at = Instant::now();
         tracing::info!(
             target: "attent_camera::device",

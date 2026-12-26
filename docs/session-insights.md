@@ -1,70 +1,19 @@
-# Ephemeral activity insights and appearance
+# How session time is counted
 
-The session timeline uses only numeric monitor snapshots. It does not assess
-productivity, detect phones, process audio, or store permanent history.
-The Rust classifier additionally exposes ActiveWorking for fresh OS input and
-MultipleFacesPresent for a raw observed count (not an inference about intent).
+The native Rust clock assigns each elapsed millisecond to one category. The first interval is unknown. A valid observation can cover at most the next 2000 ms. Longer gaps are unknown and reset the temporal filter. Use 1 or 4 samples per second for normal sessions. Very slow manual sampling cannot establish continuity.
 
-- At most 60 minutes of activity state, timestamp, and presence category are
-  held in frontend memory. They are cleared on the next Start or page reload.
-- Durations are estimated between consecutive observations up to 1500 ms apart.
-  Longer polling gaps are excluded. The final unpaired observation is not
-  extrapolated. View ranges: 5, 15, 30, 60 minutes.
-- Export CSV is explicit. Columns: timestamp, activity_state, presence.
-  Raw input events, identities, frames, and application names are not exported.
-- Appearance choices (Sage/Iris/Copper and Comfortable/Compact) alone are
-  saved to localStorage. All other history remains ephemeral.
+1. Multiple faces suspend attribution to a single user. Missing camera evidence is unknown.
+2. With one valid face, sustained nearby phone detections take precedence over sustained speech. See [model limitations](../models/EXPERIMENTAL.md). Voice activity must persist for 1.5 s. It can come from other people, recordings or a call.
+3. A confirmed single face and input within 900 ms suggest active work. A short pause can retain Working until idle reaches 5 s. The optional reading mode uses three seconds of approximately frontal facial landmarks. It can supersede input inactivity. The system cannot determine what a person is reading.
+4. Sixty seconds of idle input with a visible face can suggest Idling. Eight seconds without a face can suggest Away. A brief face miss has a 750 ms grace period. Poor lighting and occlusion can cause false absence.
+5. The remaining intervals are Unknown. No Unknown time is silently assigned to productive work.
 
-## Build and validation via kiyoromi (up to 8 Cargo jobs, no local compilation)
+## Charts and storage
 
-Run from local repository root, preserving local uncommitted work:
+The desktop UI samples the numerical snapshot, retaining up to an hour and 10,000 points in memory. A new session clears the timeline. The graph shows 60 bins in a selectable time window. Adjacent UI samples contribute at most 1500 ms and gaps remain blank. Totals come from the Rust clock and can differ from these sampled bins. CSV exports use Unix milliseconds. The session timeline and optional retained summaries have separate exports.
 
-    git switch feature/live-preview-and-activity-states
-    git pull --ff-only
-    git status --short
-    ssh kiyoromi 'mkdir -p "$HOME/attentracker-build"'
-    rsync -az --info=progress2 \
-      --exclude='.git/' --exclude='target/' --exclude='node_modules/' \
-      --exclude='.env' --exclude='.env.*' --exclude='.venv/' \
-      ./ kiyoromi:~/attentracker-build/
-    ssh kiyoromi '
-      set -eu
-      . "$HOME/.cargo/env"
-      cd "$HOME/attentracker-build"
-      pnpm --dir app/desktop install --frozen-lockfile
-      node --test app/desktop/src/activity-history.test.mjs
-      pnpm --dir app/desktop build
-      cargo fmt --all --check
-      CARGO_BUILD_JOBS=8 cargo test --locked --workspace
-      CLANG_LIB="$(find /usr/lib -name libclang.so -print -quit)"
-      test -n "$CLANG_LIB"
-      export LIBCLANG_PATH="$(dirname "$CLANG_LIB")"
-      CARGO_BUILD_JOBS=8 cargo test --locked --manifest-path app/desktop/src-tauri/Cargo.toml --bin attentracker-desktop
-      CARGO_BUILD_JOBS=8 cargo build --release --locked --offline \
-        --features tauri/custom-protocol \
-        --manifest-path app/desktop/src-tauri/Cargo.toml
-    '
-    mkdir -p app/desktop/src-tauri/target/release
-    rsync -av --progress \
-      kiyoromi:~/attentracker-build/app/desktop/src-tauri/target/release/attentracker-desktop \
-      app/desktop/src-tauri/target/release/
-    ldd app/desktop/src-tauri/target/release/attentracker-desktop | grep 'not found' || true
-    ATTENT_MODEL_PATH="$PWD/models/yunet-dynamic.onnx" \
-      ./app/desktop/src-tauri/target/release/attentracker-desktop
+Local history is disabled by default. When enabled it retains up to 100 summaries, expires records older than 30 days on startup, and supports deleting individual summaries or disabling and clearing history. Camera frames and microphone samples are not included. Session state alone does not establish productivity.
 
-If pnpm or a modern Node runtime is absent on the server, provision it
-there. The release build --offline flag assumes the server Cargo cache
-contains all dependencies; omit it only if cache resolution fails.
+## Test with us
 
-## Manual checks
-
-1. Start/Stop preserves the opt-in preview semantics and resets the chart on
-   each new session. Frames are not recorded.
-2. Change range to verify different windows without restarting the camera.
-3. Export creates only categorical timestamps, not an image or raw input log.
-4. Clear empties the session chart without affecting inference.
-5. Appearance persists after a UI restart; observations do not.
-
-Planned but missing: phone/audio models, expanded activity-state fusion,
-opt-in durable local history, trained Kernix classifier, packaged installers,
-cross-platform OS activity capture, and external tester validation.
+Test at least one transition per enabled signal. Compare measured time against a manual stopwatch. Check one person, two people, a brief occlusion, a long absence, a phone on the desk versus in hand, speech and media playback. Test Stop during startup, after disconnection and while switching panels. Send aggregate observations, version and operating system. Keep private media and device-specific logs off public issues.

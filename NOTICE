@@ -9,3 +9,11 @@ license. The standard license terms identified above control.
 
 This project may include third-party components under their own licenses. See
 dependency and attribution metadata where applicable.
+
+Attentracker is developed by the Kiyoro team with StudyProcessYuki and study group.
+YuNet: Copyright (c) 2020 Shiqi Yu, MIT.
+NanoDet: Copyright 2020-2021 RangiLyu, Apache-2.0.
+Manrope: The Manrope Project Authors, SIL OFL 1.1.
+WebRTC VAD via libfvad: WebRTC project authors and Daniel Pirch.
+ONNX Runtime on Android: Microsoft Corporation, MIT.
+See LICENSES/ and LICENSES/third-party/ for the applicable texts and patent grant.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash scripts/fetch-optional-models.sh nanodet
 fixture=$(mktemp --suffix=.png)
 trap 'rm -f -- "$fixture"' EXIT
 curl -fsSL --retry 2 https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data/astronaut.png -o "$fixture"

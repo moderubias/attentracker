@@ -35,6 +35,20 @@ fn main() {
         };
         fs::write(out.join(name), bytes).unwrap();
     }
+    let phone = root.join("../../../models/experimental/nanodet-plus-m_320.onnx");
+    println!("cargo:rerun-if-changed={}", phone.display());
+    let bytes = if phone.is_file() {
+        let bytes = fs::read(&phone).expect("Cannot read NanoDet");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "4f12723cce3d48e47ca92cb925ba74d97a965c069208edca660bbb9f7ce2c610",
+            "Incorrect NanoDet checksum"
+        );
+        bytes
+    } else {
+        vec![]
+    };
+    fs::write(out.join("nanodet.onnx"), bytes).unwrap();
     let source = root.join("../../../assets/icons/icon.jpg");
     let destination = root.join("icons/icon.png");
 
@@ -54,5 +68,19 @@ fn main() {
     icon.save_with_format(&destination, ImageFormat::Png)
         .expect("cannot convert JPEG icon to PNG");
 
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // ICO can contain an RGBA PNG. Keep the mark consistent with the Tauri icon.
+        let small = image
+            .resize_to_fill(256, 256, FilterType::Lanczos3)
+            .to_rgba8();
+        let mut png = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut png, ImageFormat::Png).unwrap();
+        let data = png.into_inner();
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&data);
+        fs::write(root.join("icons/icon.ico"), ico).unwrap();
+    }
     tauri_build::build();
 }

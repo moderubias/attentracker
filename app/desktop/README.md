@@ -1,15 +1,14 @@
 # Attentracker / Observation Studio
 
-Tauri 2 + Svelte 5, powered by `attent-core` (Rust). This is a
-**diagnostic prototype**: it detects faces and measures the capture,
-preprocessing, inference and postprocessing pipeline. It does **not**
-infer productivity, attention, user identity, or phone use.
+Tauri 2 + Svelte 5, powered by `attent-core` (Rust). Track eight
+[estimated states](../../docs/session-insights.md), inspect the timeline
+and profile the local camera and inference pipeline.
 
 ## Run
 
 ```sh
 cd app/desktop
-bash ../../scripts/fetch-yunet-dynamic.sh
+python3 ../../scripts/release-models.py
 pnpm install
 pnpm tauri dev
 ```
@@ -26,7 +25,7 @@ before the Tauri context is generated. The resulting PNG is ignored in Git.
 
 1. Choose a camera, then choose 1/s, 4/s or Max. Other sampling periods
    (0–60000 ms) and input sizes are available under Analysis settings.
-2. Enable the optional Wayland idle signal if desired. Press Start monitoring.
+2. Enable the optional idle, reading, nearby phone and speech signals as desired. Press Start monitoring.
 3. Show camera preview is opt-in. The frame number identifies the live
    image. The overlay has its own source frame and time difference, capped at
    350 ms when queued. On slow systems, select **Analyzed frames only**

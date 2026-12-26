@@ -1,111 +1,128 @@
-# Attentracker
+<div align="center">
+  <img src="app/desktop/src/assets/kiyoro.svg" width="56" alt="Kiyoro">
+  <h1>Attentracker</h1>
+  <p><strong>A local activity timeline for study and work.</strong></p>
+  <p>See when you were typing, reading, away or possibly distracted. Keep the underlying images and audio on your device.</p>
 
-Local-first desktop activity observation prototype in Rust.
+  [![Checks](https://github.com/moderubias/attentracker/actions/workflows/check.yml/badge.svg)](https://github.com/moderubias/attentracker/actions/workflows/check.yml)
+  [![Release](https://img.shields.io/github/v/release/moderubias/attentracker?color=087d72)](https://github.com/moderubias/attentracker/releases/latest)
+  [![Rust](https://img.shields.io/badge/Rust-2024-202c29)](https://www.rust-lang.org/)
+  [![Kiyoshima Open](https://img.shields.io/badge/Kiyoshima-Open-087d72)](KIYOSHIMA.json)
 
-**Current functionality:** single-owner background camera capture (Nokhwa),
-YuNet detection through Tract, last-frame-only inference, opt-in live local
-preview with approximate recent face bounding boxes/landmarks, numerical
-latency telemetry, and conservative, provisional activity states in
-Tauri 2 + Svelte. On compatible Wayland compositors (ext-idle-notify-v1
-version 2), input-idle *transitions*, not input contents, contribute
-additional evidence during a monitoring session.
+  **[Download](https://github.com/moderubias/attentracker/releases/latest) · [На русском](README.ru.md) · [Rust & iOS SDK](sdk/README.md) · [Join testing](https://t.me/moderubias)**
+</div>
 
-The desktop includes English and Russian UI, a local session summary,
-optional aggregate history (100 entries, 30 days), CSV export, tray
-controls, and start/stop from any view. Kernix 0.14 filters temporal
-evidence using explicit weights. There is no trained productivity,
-identity, phone, gaze, audio or conversation classifier. Packaging
-and cross-platform input observers remain future work.
+![Activity timeline with eight state totals, time-range controls and a local CSV export](docs/screenshots/timeline.png)
 
-## Architecture
+*Desktop interface with simulated observations. The estimated work total combines active input and quieter work periods.*
 
-- `crates/attent-camera`: RGB capture, metadata, letterbox preprocessing.
-- `crates/attent-model`: ONNX inference and YuNet postprocessing.
-- `crates/attent-core`: model/capture workers, one-slot latest-frame buffer,
-  opt-in asynchronous preview, numerical observation snapshots, lifecycle.
-- `crates/attent-activity`: temporal classifier and optional Wayland
-  input-idle transition observer (Linux); unsupported platforms remain Unknown.
-- `crates/attent-bin`: one-frame diagnostic command.
-- `app/desktop`: optional Tauri 2 desktop prototype (separate Cargo workspace).
+## Start a session
 
-## Throughput experiments
+1. Select your camera. Enable only the signals you want to use.
+2. Choose **Start monitoring**. Live preview is off by default. To inspect exact detections on slower hardware, select **Analyzed frames only** before showing the preview.
+3. Open **Activity** to inspect the last 5, 15, 30 or 60 minutes. Hover over an interval or focus it with the keyboard. Select a state to highlight it.
+4. **Stop** releases the sensors. The summary remains visible. Enable local history before your next session if you want to keep summaries.
 
-Measured in the original sequential pipeline on the reference i3 laptop:
-about **20.9 analyzed FPS at 320px** and **29.5 FPS at 160px** (release,
-preview disabled). Those figures are baselines, not guarantees for the new
-concurrent camera implementation; it requires a fresh on-device benchmark.
-See [performance.md](docs/performance.md) and
-[live-preview-activity.md](docs/live-preview-activity.md).
+The desktop timeline shows sampled observations. The Rust session clock accounts for all elapsed time, including unknown intervals. An input source being available and a face being visible can overlap. They are never added together to calculate work time.
 
-## Run
+## What the timer counts
 
-```sh
-cargo fmt --all --check
-cargo check --workspace
-cargo test --workspace
-cargo run -p attent-bin -- --list
-# Select an available device, e.g. index 0
-cargo run -p attent-bin -- --camera 0 --side 640
+| State | Evidence |
+| --- | --- |
+| `ActiveWorking` | One confirmed face and recent input, up to 900 ms old. |
+| `Working` | A short pause after active input, or at least three seconds of roughly frontal face geometry with reading mode enabled. |
+| `PossiblePhoneUse` | A persistent phone detection near one face. Small or distant phones are easily missed. |
+| `MultipleFacesPresent` | More than one face. Individual attribution stops. |
+| `PossibleConversation` | Sustained speech with one face visible. Requires microphone opt-in. Media playback can also trigger it. |
+| `Idling` | A visible face with at least one minute of input inactivity, unless another enabled signal takes priority. |
+| `Away` | No face detected for at least eight seconds of sufficiently frequent observations. |
+| `Unknown` | Startup, missing signals, unreliable detections or gaps. |
+
+**These are estimates.** A face detector cannot know what you are thinking. A visible phone may be unused. Speech detection cannot identify a speaker. Use the timeline for personal reflection. See [signal rules and limitations](docs/session-insights.md).
+
+## Downloads
+
+| Target | Package | Notes |
+| --- | --- | --- |
+| Windows 10 and 11 | ZIP · x86-64 / ARM64 | Extract and run `Attentracker.exe`. Requires WebView2. |
+| Linux | DEB or tar.gz · x86-64 / ARM64 | Built on Ubuntu 24.04. Needs WebKitGTK 4.1, GTK 3, ALSA and camera access. |
+| macOS | ZIP · Apple Silicon / Intel | Contains an ad hoc signed app. No Apple notarization. |
+| Android 8+ | Signed universal APK | Front camera, on-device analysis, per-state timers. Only monitors while visible. |
+| Rust | SDK archive | Source crate, example and local API reference. |
+| iOS developers | XCFramework | C interface and Swift wrapper for device and simulator. No iPhone application. |
+
+Downloads are provided through [GitHub Releases](https://github.com/moderubias/attentracker/releases). Compare the file digest with `SHA256SUMS`. The project is in public testing. Windows builds have no Authenticode signature.
+
+<details>
+<summary><strong>Desktop controls</strong></summary>
+
+![Desktop setup and sensor controls](docs/screenshots/dashboard.png)
+
+The **Profiler** separates inference latency from acquisition and JPEG encoding. The camera and preview use independent workers. You can keep analysis running without requesting images in the UI.
+
+</details>
+
+## Privacy by default
+
+- No account, video upload or remote telemetry. Desktop frames and transient microphone samples stay in memory.
+- The camera starts on your command. System idle, phone analysis, microphone and reading mode are separate options. No keystroke contents, window titles, transcripts or face identities are collected.
+- Closing the desktop window ends capture. Hiding preview alone leaves analysis running. Android stops on pause and observes touches only inside the app.
+- Desktop history is off by default. If enabled, up to 100 summaries are stored locally. Records older than 30 days are removed on launch. Exported CSV files remain under your control. Device names and paths can appear in diagnostic logs.
+- Get permission from people who may be in view or audible. Do not share private recordings or raw logs when [reporting a problem](https://github.com/moderubias/attentracker/issues/new).
+
+## Build with Rust
+
+The [developer guide](sdk/README.md) includes an executable example, signal units, the session clock and the Apple API. Numeric input lets you bring your own detectors.
+
+```toml
+[dependencies]
+attent-activity = { git = "https://github.com/moderubias/attentracker", tag = "v0.2.0" }
 ```
 
-For the graphical window on Linux, install Tauri 2 system dependencies
-(including WebKitGTK 4.1). Then:
+```rust
+use attent_activity::{ActivityState, Observation, Tracker};
 
-```sh
-bash scripts/fetch-yunet-dynamic.sh
-cd app/desktop
-pnpm install
-pnpm tauri dev
+fn main() -> Result<(), &'static str> {
+    let mut tracker = Tracker::new();
+    let sample = Observation {
+        faces: Some(1), face_score: Some(0.94), idle_ms: Some(40),
+        ..Default::default()
+    };
+    tracker.observe(0, sample)?;
+    assert_eq!(tracker.observe(500, sample)?, ActivityState::ActiveWorking);
+    println!("Estimated work: {} ms", tracker.totals_at(1500)?.work_ms());
+    Ok(())
+}
 ```
 
-Desktop installers are not yet available. Desktop builds embed
-checksum-verified YuNet weights. Fetch the dynamic
-model before building for 160/320 px. A checkout with only the fixed
-model offers 640 px. ATTENT_MODEL_PATH explicitly overrides the embedded
-model for all sizes. A production Tauri binary can be compiled on another Linux machine with
-`cargo build --release --features tauri/custom-protocol`; see
-[remote-build.md](docs/remote-build.md).
+| Layer | Implementation |
+| --- | --- |
+| Camera | Nokhwa, bounded V4L2 reads on Linux, CameraX on Android |
+| Vision | YuNet faces and landmarks, NanoDet-Plus phone proposals, Tract on desktop, ONNX Runtime on Android |
+| Activity | [Kernix 0.14](https://github.com/moderubias/kernix) temporal filtering with explicit weights and conservative rules, WebRTC VAD |
+| UI | Tauri 2 and Svelte 5 on desktop, native Android with a shared Rust engine |
+| Input | Windows last-input time, macOS CoreGraphics, Linux X11 or supported Wayland idle protocol |
 
-Camera indices can change. Select the device by name or enter its index.
-The default target sampling period is 250 ms.
+### From source
 
-## Privacy and interpretation
+Install stable Rust, Python 3, Node 24, pnpm 12 and [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). Linux also requires libclang, V4L2 and ALSA development packages. From the repository root:
 
-Camera and optional Wayland input-idle monitoring begin only when the
-user presses Start. Without preview, the UI receives only numerical data.
-When explicitly enabled, fresh camera images are encoded in memory for the
-**local** WebView. Face overlays are based on the most recent completed ML
-observation and can be slightly older than the displayed image; the UI
-labels their age. Disabling preview clears its image buffer; no image
-uploads, remote telemetry or video files are implemented.
+```sh
+python3 scripts/release-models.py
+cargo run -p attent-activity --example session
+cargo test --locked --workspace
+pnpm --dir app/desktop install --frozen-lockfile
+pnpm --dir app/desktop tauri dev
+```
 
-A face in view is **not** proof of work or productivity. The provisional
-`Away` state means only that no face has been detected for eight seconds;
-it is not proof of physical absence. `Working` means recent verified OS
-input with one visible face, not task relevance or identity. Without input
-evidence, `Working` and `Idling` cannot be assigned. Camera errors give
-`Unknown`; input content and audio are never recorded.
+The build-time downloader checks model hashes. The application does not fetch models at runtime. See [desktop](app/desktop/README.md), [Android](app/android/README.md), [model provenance](models/EXPERIMENTAL.md) and [CI/CD](.github/workflows/release.yml).
 
-This is early-stage software, not a security guarantee. Review camera
-permissions, platform behavior and dependencies before use.
+## Help us test
 
-## Model and licensing
+Developed by the **[Kiyoro team](https://kiyo.ro)** in collaboration with [StudyProcessYuki](https://t.me/StudyProcessYuki) and the study group community. We particularly welcome Windows 10/11 and Linux testers. Please include your OS, camera type, enabled signals, expected state and observed result. Contact [@moderubias](https://t.me/moderubias) or [open an issue](https://github.com/moderubias/attentracker/issues).
 
-Project source is licensed under `MIT OR Apache-2.0`.
-Bundled/third-party model weights and dependencies retain their own
-licenses. Verify the specific YuNet model attribution and redistribution
-terms before distributing packaged binaries.
+The project uses AI-assisted development. Generated code is reviewed and tested. Reproducible reports and contributions are welcome.
 
-Optional NanoDet-Plus and Silero VAD weights may be downloaded separately
-with `bash scripts/fetch-optional-models.sh all`. They are **not loaded or
-integrated** in the running application. See [experimental model notes](models/EXPERIMENTAL.md)
-for provenance, integrity limitations, and integration requirements.
+## License
 
-## Verification
-
-The camera preprocessing and YuNet postprocessing have unit tests,
-and the optional integration test runs single-face, mirrored-pair and blank-frame checks.
-Run `bash scripts/test-recognition.sh` after fetching dynamic YuNet.
-It downloads the pinned [NASA astronaut photograph from scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut) to a temporary file.
-The revised preview and timing instrumentation still require desktop
-integration tests on the target machine.
+**[Kiyoshima Open](KIYOSHIMA.json)** · [MIT](LICENSES/MIT.txt) **or** [Apache-2.0](LICENSES/Apache-2.0.txt), at your option. The [license declaration](LICENSE) and component texts control. See [NOTICE](NOTICE) and [third-party licenses](LICENSES/third-party) for models, fonts and other bundled components.

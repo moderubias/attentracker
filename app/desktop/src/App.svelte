@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { fly } from "svelte/transition";
+  import ActivityInsights from "./ActivityInsights.svelte";
+  import {STATES, label, type ActivitySample, type TrackedState} from "./activity-history";
   import logo from "./assets/kiyoro.svg";
   import { duration, loadHistory, storeHistory, type Session } from "./lib/session";
   import { cubicOut, cubicIn } from "svelte/easing";
@@ -21,12 +23,18 @@
 
   type Phase = "stopped" | "starting" | "running" | "stopping" | "error";
   type Presence = "unknown" | "no_face" | "face_present" | "multiple_faces";
-  type ActivityState = "unknown" | "working" | "idling" | "away";
+  type ActivityState = TrackedState;
   type Snapshot = {
     phase: Phase;
     modelInputSide?: number;
     intervalMs?: number;
     inputEnabled?: boolean;
+    phoneEnabled?: boolean;
+    microphoneEnabled?: boolean;
+    microphoneError?: string | null;
+    phoneError?: string | null;
+    speech?: boolean | null;
+    phoneScore?: number | null;
     previewEnabled?: boolean;
     session?: Session;
     observationAgeMs?: number;
@@ -172,6 +180,23 @@
   let listing = $state(false);
   let cameraError = $state("");
   let inputEnabled = $state(false);
+  let readingEnabled = $state(false);
+  let microphoneEnabled = $state(false);
+  let phoneEnabled = $state(false);
+  let phoneAvailable = $state(false);
+  let timeline = $state.raw<ActivitySample[]>([]);
+  let timelineFile = $state("");
+  async function exportTimeline() {
+    try {
+      timelineFile = await call<string>("export_timeline", {samples:timeline});
+    } catch (e) {commandError = String(e);}
+  }
+  async function openKiyoro(event: MouseEvent) {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    event.preventDefault();
+    try { await call("open_kiyoro"); }
+    catch (e) {commandError=String(e);}
+  }
   let connectionError = $state("");
   let previewError = $state("");
   let stopping = $state(false);
@@ -192,13 +217,9 @@
   let presenceName = $derived(({ unknown:t("Waiting for data","Ждём данные"), no_face:t("No face detected","Лицо не обнаружено"),
     face_present:t("One face visible","Видно одно лицо"), multiple_faces:t("Multiple faces","Несколько лиц") })[snapshot.presence]);
   let activityName = $derived(unknownLink || stale ? t("No fresh data","Нет свежих данных") :
-    snapshot.phase !== "running" ? phaseName : snapshot.presence === "multiple_faces" ?
-    t("Individual estimate paused","Индивидуальная оценка приостановлена") :
-    ({unknown:presenceName, working:t("Recent input","Был ввод"),
-      idling:t("No input for 1 minute","Нет ввода больше минуты"),
-      away:t("No face for at least 8 s","Лицо не видно от 8 с")})[snapshot.activityState]);
+    snapshot.phase !== "running" ? phaseName : label(snapshot.activityState, ru));
   let inputName = $derived(!(busy ? snapshot.inputEnabled : inputEnabled) ? t("Off","Отключён")
-    : !busy ? t("On at start","При запуске") : (snapshot.inputSource ? "Wayland" : t("Unavailable · camera only","Недоступен · только камера")));
+    : !busy ? t("On at start","При запуске") : (snapshot.inputSource ? (snapshot.inputSource.startsWith("wayland") ? "Wayland" : snapshot.inputSource) : t("Unavailable · camera only","Недоступен · только камера")));
   let details = $derived(connectionError || commandError || snapshot.lastError || previewError || snapshot.lastPreviewError || cameraError);
   function explain(message: string) {
     if (connectionError) return t("Camera state unknown. Retry or stop monitoring.","Состояние камеры неизвестно. Повторите запрос или остановите наблюдение.");
@@ -239,6 +260,7 @@
 
   const views = [
     { id: "observe", label: "Observation" },
+    { id: "activity", label:"Activity" },
     { id: "profile", label: "Profiler" },
     { id: "settings", label: "Settings" }
   ] as const;
@@ -321,6 +343,13 @@
       const current = await call<Snapshot>("monitor_status");
       if (epoch !== sessionEpoch) return;
       const ended = busy && (current.phase === "stopped" || current.phase === "error");
+      if (current.phase === "running" && current.framesAnalyzed > snapshot.framesAnalyzed && current.lastObservedAtMs != null) {
+        const at = current.lastObservedAtMs;
+        if (at > (timeline.at(-1)?.at ?? 0)) {
+          const recent = timeline.filter(v=>v.at >= at-3_600_000).slice(-9_999);
+          timeline = [...recent,{at,state:current.activityState,presence:current.presence}];
+        }
+      }
       snapshot = current;
       connectionError = "";
       const ms = performance.now() - started;
@@ -328,7 +357,7 @@
       metrics.statusLatencyMaxMs = Math.max(metrics.statusLatencyMaxMs, ms);
       if (ended && rememberSession && history.enabled && current.framesAnalyzed && current.session) {
         const {elapsedMs, oneMs, multipleMs, absentMs, unknownMs, inputMs} = current.session;
-        history.rows = [{ended:Date.now(),elapsedMs,oneMs,multipleMs,absentMs,unknownMs,inputMs},...history.rows].slice(0,100);
+        history.rows = [{ended:Date.now(),stateMs:current.session.stateMs,elapsedMs,oneMs,multipleMs,absentMs,unknownMs,inputMs},...history.rows].slice(0,100);
         saveHistory();
       }
       if (current.phase !== "running" || (current.previewEnabled === false && !previewPending && imageEpoch === previewEpoch)) {
@@ -381,10 +410,11 @@
     rememberSession = history.enabled;
     try {
       await call("start_monitor", {
-        cameraIndex,intervalMs,modelInputSide,inputEnabled,
+        cameraIndex,intervalMs,modelInputSide,inputEnabled,phoneEnabled,microphoneEnabled,readingEnabled,
         cameraName: manual ? null : cameras.find(([id])=>id===cameraIndex)?.[1]
       });
       if (epoch === sessionEpoch) {
+        timeline=[];timelineFile="";
         snapshot = {...empty, phase:"starting", inputEnabled, cameraIndex:cameraIndex ?? null};
         await refresh();
       }
@@ -442,6 +472,7 @@
     document.addEventListener("visibilitychange",visibility);
     window.addEventListener("pagehide",hidePreview);
     if (history.enabled) saveHistory();
+    void call<boolean>("phone_available").then(v=>phoneAvailable=v).catch(()=>phoneAvailable=false);
     void devices();
     void refresh();
     const timer = window.setInterval(() => {
@@ -480,7 +511,7 @@
           class:active={activeView === view.id}
           aria-current={activeView === view.id ? "page" : undefined}
           onclick={() => go(view.id)}
-        >{t(view.label, ["Наблюдение","Анализ","Настройки"][viewOrder.indexOf(view.id)])}</button>
+        >{t(view.label, ["Наблюдение","Активность","Анализ","Настройки"][viewOrder.indexOf(view.id)])}</button>
       {/each}
     </nav>
 
@@ -586,6 +617,16 @@
                 <section class="state-card" data-state={snapshot.activityState} role="status">
                   <p class="small-label">{t("Camera evidence","Данные камеры")}</p>
                   <p class="state-name">{stale || unknownLink ? activityName : presenceName}</p>
+                  {#if snapshot.session?.stateMs}
+                    <button class="text-btn" onclick={()=>go("activity")}>{t("Work time","Время работы")} · {duration(snapshot.session.stateMs[1]+snapshot.session.stateMs[2])} ↗</button>
+                  {/if}
+                  {#if snapshot.microphoneEnabled}
+                    <p class="state-detail">{t("Microphone","Микрофон")} · {snapshot.microphoneError ? t("Unavailable","Недоступен") : snapshot.speech == null ? t("No signal","Нет сигнала") : snapshot.speech ? t("Speech","Речь") : t("Quiet","Тишина")}</p>
+                  {/if}
+                  {#if snapshot.phoneEnabled}
+                    <p class="state-detail">NanoDet · {snapshot.phoneError ? t("Unavailable","Недоступен") : snapshot.phoneScore == null ? "—" : Math.round(snapshot.phoneScore*100)+"%"}</p>
+                  {/if}
+                  {#if snapshot.microphoneError || snapshot.phoneError}<details class="advanced"><summary>{t("Sensor error","Ошибка датчика")}</summary>{snapshot.microphoneError || snapshot.phoneError}</details>{/if}
                   <p class="state-detail">{t("System idle signal","Системный сигнал простоя")} · {inputName}</p>
                   {#if (snapshot.intervalMs ?? 0)>2000}<p class="state-detail">{t("Sparse samples cannot confirm continuous presence.","Редкие измерения не подтверждают непрерывное присутствие.")}</p>{/if}
                 </section>
@@ -636,11 +677,19 @@
                   {#if !Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > 60000}<p role="alert">{t("Use 0–60000 whole milliseconds.","Укажите целое число от 0 до 60000 мс.")}</p>{/if}
                   {#if manual && (cameraIndex == null || !Number.isInteger(cameraIndex) || cameraIndex < 0 || cameraIndex > 4294967295)}<p role="alert">{t("Use a camera index from 0 to 4294967295.","Номер камеры — целое число от 0 до 4294967295.")}</p>{/if}
                   <label class="option"><input type="checkbox" bind:checked={inputEnabled} disabled={commandPending} />{t("Use system idle signal","Учитывать простой системы")}</label>
-                  <p class="field-note">{t("Optional on supported Wayland desktops. No keystroke contents.","Доступно на совместимых системах Wayland. Содержимое ввода не записывается.")}</p>
+                  <p class="field-note">{t("Recent input suggests active work. No keystrokes are stored.","Недавний ввод — признак активной работы. Содержимое ввода не записывается.")}</p>
+                  <label class="option"><input type="checkbox" bind:checked={readingEnabled} disabled={commandPending} />{t("Count screen-facing reading as work","Считать чтение у экрана работой")}</label>
+                  <label class="option"><input type="checkbox" bind:checked={phoneEnabled} disabled={!phoneAvailable || commandPending} />{t("Nearby phone · NanoDet","Телефон рядом · NanoDet")}</label>
+                  {#if !phoneAvailable}<p class="field-note">{t("NanoDet is not included in this build.","Модель NanoDet не включена в сборку.")}</p>{/if}
+                  <label class="option"><input type="checkbox" bind:checked={microphoneEnabled} disabled={commandPending} />{t("Speech detection · microphone","Определять речь · микрофон")}</label>
+                  <p class="field-note">{t("Enable signals before starting. Continuous speech can include other people or a recording.","Включите нужные сигналы до запуска. Микрофон может слышать других людей или запись.")}</p>
                 </section>
               {/if}
             </aside>
           </div>
+        {:else if activeView === "activity"}
+          <ActivityInsights session={snapshot.session} samples={timeline} {ru} active={busy} exporting={exportTimeline} />
+          {#if timelineFile}<p role="status">{t("Downloads","Загрузки")} · {timelineFile}</p>{/if}
         {:else if activeView === "profile"}
           <!-- ————— Profiler ————— -->
           <div class="profile-grid">
@@ -829,7 +878,7 @@
               <h2>{t("Privacy","Приватность")}</h2>
               <p class="stage-sub">{t("Camera analysis is local. No video, audio or keystrokes are stored. Technical logs can include device information.","Анализ выполняется на устройстве. Видео, звук и нажатия клавиш не сохраняются. Журнал диагностики может содержать сведения об устройстве.")}</p>
               <label class="option"><input type="checkbox" bind:checked={inputEnabled} disabled={busy || commandPending}/>{t("Use system idle signal","Учитывать простой системы")}</label>
-              <p class="field-note">{inputName} · {t("Wayland idle transitions only. A visible face does not prove attention.","Только переходы простоя Wayland. Наличие лица не подтверждает внимательность.")}</p>
+              <p class="field-note">{inputName} · {t("Idle time only. A visible face does not prove attention.","Только длительность простоя. Наличие лица не подтверждает внимательность.")}</p>
               <label class="option"><input type="checkbox" checked={tray} disabled={trayPending} onchange={toggleTray}/>{t("Show tray controls","Управление из трея")}</label>
               <p class="field-note">{t("Minimize to continue. Closing stops the camera.","Сверните окно для работы в фоне. Закрытие отключает камеру.")}</p>
               <h2>{t("Local history","История на устройстве")}</h2>
@@ -851,6 +900,7 @@
                   <details class="advanced">
                     <summary>{new Date(row.ended).toLocaleString(ru ? "ru" : "en")} · {duration(row.elapsedMs)}</summary>
                     <p>{t("One face","Одно лицо")} · {duration(row.oneMs)}<br/>{t("Several","Несколько")} · {duration(row.multipleMs)}<br/>{t("No face","Нет лица")} · {duration(row.absentMs)}<br/>{t("Unknown","Нет данных")} · {duration(row.unknownMs)}</p>
+                    {#if row.stateMs}<dl>{#each STATES as key,index}<div><dt>{label(key,ru)}</dt><dd>{duration(row.stateMs[index])}</dd></div>{/each}</dl>{/if}
                     <button class="text-btn" onclick={() => {history.rows.splice(i,1);saveHistory();}}>{t("Delete summary","Удалить сводку")}</button>
                   </details>
                 {/each}
@@ -891,6 +941,9 @@
         {paused ? t("Resume","Продолжить") : snapshot.phase === "error" ? t("Retry","Повторить") : t("Start monitoring","Начать наблюдение")}
       </button>
     {/if}
-    <img class="kiyoro" src={logo} width="30" height="31" alt="Kiyoro" />
+    <a class="kiyoro-link" href="https://kiyo.ro" target="_blank" rel="noopener noreferrer" onclick={openKiyoro} aria-label={t("Developed by the Kiyoro team · kiyo.ro","Разработано командой Kiyoro · kiyo.ro")}>
+      <span>{t("Developed by the","Разработано командой")} <b>{t("Kiyoro team","Kiyoro")}</b></span>
+      <img class="kiyoro" src={logo} width="28" height="29" alt="" />
+    </a>
   </footer>
 </div>

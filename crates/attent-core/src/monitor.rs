@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use attent_activity::{ActivityState, InputEvidence, InputIdleMonitor, TemporalClassifier};
+use attent_activity::{ActivityState, InputIdleMonitor, Observation, Tracker};
 use attent_camera::prepare_yunet;
 use attent_model::{DetectorConfig, YuNetDetector, YuNetModel};
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, Resolution};
@@ -31,6 +31,9 @@ pub struct MonitorConfig {
     pub embedded_model: Option<&'static [u8]>,
     pub input_enabled: bool,
     pub camera_name: Option<String>,
+    pub phone_model: Option<&'static [u8]>,
+    pub microphone_enabled: bool,
+    pub reading_enabled: bool,
 }
 
 impl MonitorConfig {
@@ -89,6 +92,12 @@ pub struct MonitorSnapshot {
     pub phase: MonitorPhase,
     pub presence: Presence,
     pub activity_state: ActivityState,
+    pub microphone_enabled: bool,
+    pub speech: Option<bool>,
+    pub phone_enabled: bool,
+    pub phone_score: Option<f32>,
+    pub microphone_error: Option<String>,
+    pub phone_error: Option<String>,
     /// Missing means no OS-wide input evidence; never assume activity.
     pub input_source: Option<String>,
     pub camera_index: Option<u32>,
@@ -176,6 +185,8 @@ impl Monitor {
                 .is_some_and(|age| age > status.interval_ms.saturating_mul(3).max(2000))
         {
             status.activity_state = ActivityState::Unknown;
+            status.speech = None;
+            status.phone_score = None;
             status.presence = Presence::Unknown;
             status.face_count = None;
             status.best_confidence = None;
@@ -274,6 +285,8 @@ impl Monitor {
                 session: crate::Session::start(Instant::now()),
                 model_input_side: Some(config.model_input_side),
                 input_enabled: config.input_enabled,
+                microphone_enabled: config.microphone_enabled,
+                phone_enabled: config.phone_model.is_some(),
                 interval_ms: config.sample_interval.as_millis() as u64,
                 ..MonitorSnapshot::default()
             };
@@ -307,6 +320,10 @@ impl Monitor {
                 }
                 let mut state = snapshot.lock().unwrap_or_else(|p| p.into_inner());
                 state.session.finish();
+                state.microphone_enabled = false;
+                state.phone_enabled = false;
+                state.speech = None;
+                state.phone_score = None;
                 state.preview_started_at = None;
                 state.preview_requested_at = None;
                 state.analyzed_preview = false;
@@ -476,7 +493,37 @@ fn observe(
     let mut previous_driver_timestamp: Option<Duration> = None;
     let mut last_analyzed_sequence = 0_u64;
     let mut stats = DiagnosticsWindow::new();
-    let mut classifier = TemporalClassifier::default();
+    let mut classifier = Tracker::new();
+    let origin = Instant::now();
+    let mut phone =
+        config
+            .phone_model
+            .and_then(|data| match attent_model::PhoneDetector::from_bytes(data) {
+                Ok(model) => Some(model),
+                Err(e) => {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).phone_error =
+                        Some(e.to_string());
+                    None
+                }
+            });
+    let mut phone_sample: Option<(Instant, f32)> = None;
+    if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return Ok(());
+    }
+    let voice = if config.microphone_enabled {
+        match crate::speech::Speech::start() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .microphone_error = Some(e.to_string());
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut last_logged_activity = ActivityState::Unknown;
     // Start only after the user pressed Start. Drop stops the input observer
     // promptly and no keystrokes, coordinates or content are accessed.
@@ -550,14 +597,49 @@ fn observe(
             faces: faces.clone(),
         });
         let input_idle_for = input_observer.as_ref().and_then(InputIdleMonitor::idle_for);
-        let activity_state = classifier.classify(
-            frame.meta.received_tick,
-            faces.len(),
-            faces.first().map(|f| f.confidence),
-            InputEvidence {
-                idle_for: input_idle_for,
-            },
-        );
+        let tick = frame.meta.received_tick;
+        let speech = voice.as_ref().and_then(crate::speech::Speech::signal);
+        let mut reading = false;
+        if let [face] = faces.as_slice() {
+            let [left, right, nose, _, _] = face.landmarks;
+            let eye_distance = (right[0] - left[0]).abs();
+            let middle = (left[0] + right[0]) / 2.;
+            reading = config.reading_enabled
+                && eye_distance > 4.
+                && (nose[0] - middle).abs() <= eye_distance * 0.32
+                && (left[1] - right[1]).abs() <= eye_distance * 0.35;
+            if let Some(model) = &phone
+                && phone_sample.is_none_or(|(at, _)| {
+                    tick.saturating_duration_since(at) >= Duration::from_millis(450)
+                })
+            {
+                match model.nearby(&frame.rgb, face) {
+                    Ok(value) => phone_sample = Some((tick, value)),
+                    Err(err) => {
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).phone_error =
+                            Some(err.to_string());
+                        phone = None;
+                        phone_sample = None;
+                    }
+                }
+            }
+        } else {
+            phone_sample = None;
+        }
+        let phone_score = phone_sample.map(|(_, score)| score);
+        let activity_state = classifier
+            .observe(
+                tick.saturating_duration_since(origin).as_millis() as u64,
+                Observation {
+                    faces: Some(faces.len() as u32),
+                    face_score: faces.first().map(|f| f.confidence),
+                    idle_ms: input_idle_for.map(|d| d.as_millis() as u64),
+                    reading,
+                    speech,
+                    nearby_phone: phone_score,
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
         if activity_state != last_logged_activity {
             info!(
                 target: "attent_core::activity",
@@ -591,12 +673,15 @@ fn observe(
                 frame.meta.received_tick,
                 faces.len(),
                 input_idle_for.is_some(),
+                activity_state,
                 analysis_ms,
                 skipped,
             );
             state.frames_analyzed = state.frames_analyzed.saturating_add(1);
             state.presence = Presence::from_count(faces.len());
             state.activity_state = activity_state;
+            state.phone_score = phone_score;
+            state.speech = speech;
             state.input_source = input_observer
                 .as_ref()
                 .and_then(InputIdleMonitor::source)
@@ -787,6 +872,9 @@ mod tests {
             embedded_model: None,
             input_enabled: false,
             camera_name: None,
+            phone_model: None,
+            microphone_enabled: false,
+            reading_enabled: false,
         };
         assert!(config.validate().is_ok());
         config.sample_interval = Duration::ZERO;

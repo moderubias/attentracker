@@ -4,6 +4,8 @@
 //! correlation of one consistently visible face and recent OS input activity.
 //! Face detection can miss individual frames, so changes are debounced.
 
+mod tracker;
+pub use tracker::{Durations, Observation, Tracker};
 mod temporal;
 pub use temporal::TemporalClassifier;
 
@@ -25,12 +27,17 @@ const WORKING_EXIT_IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum ActivityState {
     #[default]
-    Unknown,
-    Working,
-    Idling,
-    Away,
+    Unknown = 0,
+    ActiveWorking = 1,
+    Working = 2,
+    PossiblePhoneUse = 3,
+    MultipleFacesPresent = 4,
+    PossibleConversation = 5,
+    Idling = 6,
+    Away = 7,
 }
 
 /// Explicitly sourced, approximate OS-wide idle duration when available.
@@ -335,22 +342,7 @@ mod tests {
     }
 }
 
+mod idle;
 #[cfg(target_os = "linux")]
 mod wayland_idle;
-#[cfg(target_os = "linux")]
-pub use wayland_idle::InputIdleMonitor;
-
-#[cfg(not(target_os = "linux"))]
-pub struct InputIdleMonitor;
-#[cfg(not(target_os = "linux"))]
-impl InputIdleMonitor {
-    pub fn start() -> Self {
-        Self
-    }
-    pub fn idle_for(&self) -> Option<Duration> {
-        None
-    }
-    pub fn source(&self) -> Option<&'static str> {
-        None
-    }
-}
+pub use idle::InputIdleMonitor;
