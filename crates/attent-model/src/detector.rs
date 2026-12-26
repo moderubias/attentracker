@@ -63,12 +63,19 @@ impl YuNetDetector {
     pub fn detect(&self, output: &YuNetOutput) -> Result<Vec<FaceDetection>> {
         let geo = output.transform;
         let side = geo.input_side as usize;
-        ensure!(side == 640, "this YuNet model expects a 640x640 input");
+        ensure!(
+            matches!(side, 160 | 320 | 640),
+            "unsupported YuNet input side: {side}"
+        );
         ensure!(geo.source_width > 0 && geo.source_height > 0);
         ensure!(geo.resized_width > 0 && geo.resized_height > 0);
         ensure!(output.tensors.len() == 12, "YuNet must return 12 tensors");
 
         let mut candidates = Vec::new();
+        let mut invalid_head_scores = 0usize;
+        let mut below_threshold = 0usize;
+        let mut invalid_boxes = 0usize;
+        let mut invalid_landmarks = 0usize;
         for (head, &stride) in STRIDES.iter().enumerate() {
             let cols = side / stride;
             let cells = cols * cols;
@@ -86,11 +93,13 @@ impl YuNetDetector {
                 let class_score = cls.values[idx];
                 let object_score = obj.values[idx];
                 if !class_score.is_finite() || !object_score.is_finite() {
+                    invalid_head_scores += 1;
                     continue;
                 }
                 let confidence =
                     (class_score.clamp(0.0, 1.0) * object_score.clamp(0.0, 1.0)).sqrt();
                 if confidence < self.config.score_threshold {
+                    below_threshold += 1;
                     continue;
                 }
 
@@ -99,6 +108,7 @@ impl YuNetDetector {
                 let step = stride as f32;
                 let b = &bbox.values[idx * 4..idx * 4 + 4];
                 if !b.iter().all(|v| v.is_finite()) {
+                    invalid_boxes += 1;
                     continue;
                 }
 
@@ -108,11 +118,24 @@ impl YuNetDetector {
                 let h = b[3].exp() * step;
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if !rect.iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+                    invalid_boxes += 1;
+                    continue;
+                }
+
+                // Exclude boxes wholly inside letterbox padding before top-k/NMS.
+                // Otherwise a high-scoring invisible box can suppress a real face.
+                if rect[0] + w <= geo.pad_left as f32
+                    || rect[1] + h <= geo.pad_top as f32
+                    || rect[0] >= geo.pad_left as f32 + geo.resized_width as f32
+                    || rect[1] >= geo.pad_top as f32 + geo.resized_height as f32
+                {
+                    invalid_boxes += 1;
                     continue;
                 }
 
                 let points = &kps.values[idx * 10..idx * 10 + 10];
                 if !points.iter().all(|v| v.is_finite()) {
+                    invalid_landmarks += 1;
                     continue;
                 }
                 let mut landmarks = [[0.0; 2]; 5];
@@ -121,6 +144,7 @@ impl YuNetDetector {
                     xy[1] = (row + points[i * 2 + 1]) * step;
                 }
                 if landmarks.iter().flatten().any(|v| !v.is_finite()) {
+                    invalid_landmarks += 1;
                     continue;
                 }
 
@@ -132,8 +156,11 @@ impl YuNetDetector {
             }
         }
 
+        let candidates_before_top_k = candidates.len();
         candidates.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
         candidates.truncate(self.config.top_k);
+        let mut nms_suppressed = 0usize;
+        let mut clipped_out = 0usize;
 
         let mut selected: Vec<Candidate> = Vec::new();
         let mut faces = Vec::new();
@@ -141,6 +168,7 @@ impl YuNetDetector {
             if selected.iter().any(|other| {
                 intersection_over_union(candidate.bbox, other.bbox) > self.config.nms_threshold
             }) {
+                nms_suppressed += 1;
                 continue;
             }
             selected.push(candidate);
@@ -157,6 +185,7 @@ impl YuNetDetector {
             let x2 = x2.clamp(0.0, max_x);
             let y2 = y2.clamp(0.0, max_y);
             if x2 <= x1 || y2 <= y1 {
+                clipped_out += 1;
                 continue;
             }
 
@@ -173,6 +202,23 @@ impl YuNetDetector {
                 break;
             }
         }
+        tracing::trace!(
+            target: "attent_model::detector",
+            frame_sequence = output.frame_sequence,
+            candidate_cells = STRIDES.iter().map(|stride| (side / stride).pow(2)).sum::<usize>(),
+            below_threshold,
+            invalid_head_scores,
+            invalid_boxes,
+            invalid_landmarks,
+            candidates_before_top_k,
+            candidates_after_top_k = candidates_before_top_k.min(self.config.top_k),
+            nms_suppressed,
+            clipped_out,
+            faces = faces.len(),
+            score_threshold = self.config.score_threshold,
+            nms_threshold = self.config.nms_threshold,
+            "YuNet candidate filtering and NMS summary"
+        );
         Ok(faces)
     }
 }
@@ -213,10 +259,14 @@ mod tests {
     use super::*;
 
     fn mock_output() -> YuNetOutput {
+        mock_output_for_side(640)
+    }
+
+    fn mock_output_for_side(side: usize) -> YuNetOutput {
         let mut tensors = Vec::new();
         for group in 0..4 {
             for &stride in &STRIDES {
-                let count = (640 / stride).pow(2);
+                let count = (side / stride).pow(2);
                 let channels = [1, 1, 4, 10][group];
                 tensors.push(OutputTensor {
                     shape: vec![1, count, channels],
@@ -229,16 +279,34 @@ mod tests {
             transform: Letterbox {
                 source_width: 640,
                 source_height: 480,
-                input_side: 640,
-                resized_width: 640,
-                resized_height: 480,
+                input_side: side as u32,
+                resized_width: side as u32,
+                resized_height: side as u32 * 3 / 4,
                 pad_left: 0,
-                pad_top: 80,
+                pad_top: (side as u32 - side as u32 * 3 / 4) / 2,
             },
             frame_sequence: 1,
             received_at: SystemTime::UNIX_EPOCH,
             received_tick: Instant::now(),
         }
+    }
+
+    #[test]
+    fn padded_regions_do_not_consume_the_detection_budget() {
+        let mut output = mock_output();
+        for (row, score) in [(0, 1.0), (20, 0.81)] {
+            let idx = row * 80 + 5;
+            output.tensors[0].values[idx] = score;
+            output.tensors[3].values[idx] = 1.0;
+        }
+        let detector = YuNetDetector::new(DetectorConfig {
+            top_k: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let faces = detector.detect(&output).unwrap();
+        assert_eq!(faces.len(), 1);
+        assert!((faces[0].confidence - 0.9).abs() < 0.001);
     }
 
     #[test]
@@ -293,6 +361,26 @@ mod tests {
         let far = [30.0, 30.0, 10.0, 10.0];
         assert!(intersection_over_union(a, b) > 0.3);
         assert_eq!(intersection_over_union(a, far), 0.0);
+    }
+
+    #[test]
+    fn smaller_model_outputs_map_back_to_source_space() {
+        let mut output = mock_output_for_side(320);
+        let idx = 10 * 40 + 5; // 320/8=40 cells per row
+        output.tensors[0].values[idx] = 1.0;
+        output.tensors[3].values[idx] = 1.0;
+        output.tensors[6].values[idx * 4..idx * 4 + 4].copy_from_slice(&[
+            0.5,
+            0.5,
+            2.0_f32.ln(),
+            2.0_f32.ln(),
+        ]);
+        let faces = YuNetDetector::new(DetectorConfig::default())
+            .unwrap()
+            .detect(&output)
+            .unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].bbox, [72.0, 72.0, 32.0, 32.0]);
     }
 
     #[test]

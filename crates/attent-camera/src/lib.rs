@@ -1,4 +1,6 @@
 pub mod camera;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod preprocess;
 
 pub use camera::{AttentCamera, CaptureMeta, CapturedFrame};

@@ -1,0 +1,162 @@
+name: Build and release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_BUILD_JOBS: 3
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Desktop / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, platform: linux-arm64}
+          - {runner: windows-2022, platform: windows-x86_64}
+          - {runner: windows-11-arm, platform: windows-arm64}
+          - {runner: macos-15, platform: macos-arm64}
+          - {runner: macos-15-intel, platform: macos-x86_64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 12
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev clang libv4l-dev libasound2-dev nasm libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf
+      - name: Windows assembler
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: pwsh
+        run: |
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          }
+      - name: macOS assembler
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: command -v nasm || brew install nasm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/desktop/src-tauri
+          shared-key: desktop-${{ matrix.platform }}
+      - name: Fetch verified weights
+        run: python3 scripts/release-models.py
+      - name: Build interface
+        working-directory: app/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          node --test src/activity-history.test.mjs
+          pnpm build
+      - name: Compile native app
+        run: cargo build --locked --release --features tauri/custom-protocol --manifest-path app/desktop/src-tauri/Cargo.toml
+      - name: Package native app
+        shell: bash
+        run: bash scripts/package-desktop.sh "${{ matrix.platform }}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  android:
+    uses: ./.github/workflows/android.yml
+    secrets:
+      ATTENTRACKER_ANDROID_KEYSTORE: ${{ secrets.ATTENTRACKER_ANDROID_KEYSTORE }}
+      ATTENTRACKER_ANDROID_PASSWORD: ${{ secrets.ATTENTRACKER_ANDROID_PASSWORD }}
+
+  apple:
+    name: iOS / developer SDK only
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: bash scripts/build-apple-sdk.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package-apple-sdk
+          path: artifacts/*.zip
+          if-no-files-found: error
+
+  sdk:
+    name: Rust / SDK and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libv4l-dev libasound2-dev nasm
+      - uses: Swatinem/rust-cache@v2
+      - name: Test full workspace and both ONNX detectors
+        run: |
+          python3 scripts/release-models.py
+          ATTENT_TEST_DYNAMIC_YUNET="$PWD/models/yunet-dynamic.onnx" cargo test --workspace --locked
+          bash scripts/test-recognition.sh
+          python3 scripts/test-throughput.py
+      - name: Package standalone Rust crate
+        run: |
+          cargo package -p attent-activity --locked --no-verify
+          cargo doc -p attent-activity --locked --no-deps
+          mkdir artifacts
+          tar czf artifacts/Attentracker-Rust-SDK.tar.gz target/package/*.crate target/doc sdk LICENSE LICENSES NOTICE KIYOSHIMA.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package-rust-sdk
+          path: artifacts/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [desktop, android, apple, sdk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: artifacts
+      - name: Publish only the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "v$(python3 -c 'import json;print(json.load(open("app/desktop/package.json"))["version"])')"
+          test -s artifacts/Attentracker-Android.apk
+          test "$(find artifacts -type f |wc -l)" -eq 11
+          (cd artifacts && sha256sum * >SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" artifacts/* --verify-tag --title "Attentracker $GITHUB_REF_NAME" --notes-file docs/RELEASE.md --latest

@@ -1,0 +1,17 @@
+[package]
+name = "attent-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "attentracker"
+crate-type = ["staticlib","cdylib","rlib"]
+
+[dependencies]
+attent-activity.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+webrtc-vad = "0.4.0"

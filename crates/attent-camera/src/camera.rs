@@ -13,6 +13,9 @@ use nokhwa::{
 
 /// Owns the camera stream. Create it once; capture frames as needed.
 pub struct AttentCamera {
+    #[cfg(target_os = "linux")]
+    camera: crate::linux::TimedCamera,
+    #[cfg(not(target_os = "linux"))]
     camera: Camera,
     sequence: u64,
 }
@@ -57,8 +60,19 @@ impl AttentCamera {
     /// `format` must be advertised by the selected device.
     pub fn new(index: CameraIndex, format: CameraFormat) -> Result<Self, NokhwaError> {
         let request = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(format));
-        let mut camera = Camera::new(index, request)?;
-        camera.open_stream()?;
+        let camera = Camera::new(index, request)?;
+        Self::open(camera)
+    }
+
+    fn open(camera: Camera) -> Result<Self, NokhwaError> {
+        #[cfg(target_os = "linux")]
+        let camera = crate::linux::TimedCamera::open(camera)?;
+        #[cfg(not(target_os = "linux"))]
+        let camera = {
+            let mut camera = camera;
+            camera.open_stream()?;
+            camera
+        };
         Ok(Self {
             camera,
             sequence: 0,
@@ -68,6 +82,18 @@ impl AttentCamera {
     /// Negotiates the nearest decodable format instead of requiring an exact match.
     /// This still requires the device to support the requested pixel encoding.
     pub fn new_preferred(index: CameraIndex, format: CameraFormat) -> Result<Self, NokhwaError> {
+        #[cfg(target_os = "macos")]
+        if !nokhwa::nokhwa_check() {
+            let (send, recv) = std::sync::mpsc::channel();
+            nokhwa::nokhwa_initialize(move |granted| {
+                let _ = send.send(granted);
+            });
+            if !matches!(recv.recv_timeout(Duration::from_secs(60)), Ok(true)) {
+                return Err(NokhwaError::OpenStreamError(
+                    "Camera permission denied".into(),
+                ));
+            }
+        }
         let opened_at = Instant::now();
         tracing::info!(
             target: "attent_camera::device",
@@ -76,7 +102,7 @@ impl AttentCamera {
             "opening camera"
         );
         let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(format));
-        let mut camera = match Camera::new(index.clone(), requested) {
+        let camera = match Camera::new(index.clone(), requested) {
             Ok(camera) => camera,
             Err(error) => {
                 tracing::warn!(
@@ -92,17 +118,14 @@ impl AttentCamera {
                 Camera::new(index, fallback)?
             }
         };
-        camera.open_stream()?;
+        let stream = Self::open(camera)?;
         tracing::info!(
             target: "attent_camera::device",
-            negotiated_format = ?camera.camera_format(),
+            negotiated_format = ?stream.format(),
             opened_ms = opened_at.elapsed().as_secs_f64() * 1000.0,
             "camera stream opened"
         );
-        Ok(Self {
-            camera,
-            sequence: 0,
-        })
+        Ok(stream)
     }
 
     pub fn device(&self) -> &CameraInfo {
@@ -114,8 +137,26 @@ impl AttentCamera {
     }
 
     pub fn capture(&mut self) -> Result<CapturedFrame, NokhwaError> {
+        self.read(true)?
+            .ok_or_else(|| NokhwaError::ReadFrameError("Missing frame".into()))
+    }
+
+    /// Keep draining the device even if this frame need not be decoded.
+    pub fn read(&mut self, decode: bool) -> Result<Option<CapturedFrame>, NokhwaError> {
         let capture_start = Instant::now();
-        let buffer = self.camera.frame()?;
+        let buffer = self.camera.frame().map_err(|err| {
+            tracing::error!(
+                target: "attent_camera::capture",
+                sequence_expected = self.sequence.saturating_add(1),
+                error = %err,
+                "camera backend failed to provide a frame"
+            );
+            err
+        })?;
+        self.sequence = self.sequence.saturating_add(1);
+        if !decode {
+            return Ok(None);
+        }
         let received_tick = Instant::now();
         let received_at = SystemTime::now();
         let capture_duration = received_tick.duration_since(capture_start);
@@ -123,10 +164,24 @@ impl AttentCamera {
         let driver_timestamp = buffer.capture_timestamp();
         let source_format = buffer.source_frame_format();
         let decode_start = Instant::now();
-        let rgb = buffer.decode_image::<RgbFormat>()?;
+        let rgb = buffer.decode_image::<RgbFormat>().map_err(|err| {
+            tracing::error!(
+                target: "attent_camera::capture",
+                source_format = ?source_format,
+                error = %err,
+                "camera frame decode failed"
+            );
+            err
+        })?;
         let decode_duration = decode_start.elapsed();
+        if capture_duration > Duration::from_secs(2) {
+            tracing::warn!(
+                target: "attent_camera::capture",
+                capture_ms = capture_duration.as_secs_f64() * 1000.0,
+                "capture backend blocked for over 2 seconds"
+            );
+        }
 
-        self.sequence = self.sequence.saturating_add(1);
         tracing::trace!(
             target: "attent_camera::capture",
             sequence = self.sequence,
@@ -134,9 +189,12 @@ impl AttentCamera {
             decode_ms = decode_duration.as_secs_f64() * 1000.0,
             width = rgb.width(),
             height = rgb.height(),
+            source_format = ?source_format,
+            driver_timestamp_present = driver_timestamp.is_some(),
+            driver_timestamp_ms = driver_timestamp.map(|t| t.as_secs_f64() * 1000.0).unwrap_or(-1.0),
             "frame captured and decoded"
         );
-        Ok(CapturedFrame {
+        Ok(Some(CapturedFrame {
             rgb,
             meta: CaptureMeta {
                 camera_index: self.camera.index().clone(),
@@ -149,8 +207,6 @@ impl AttentCamera {
                 capture_duration,
                 decode_duration,
             },
-        })
+        }))
     }
 }
-
-// Nokhwa already implements Drop for Camera. Do not add another Drop here.

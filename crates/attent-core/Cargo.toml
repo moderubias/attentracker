@@ -5,10 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cpal = "0.15.3"
+webrtc-vad = "0.4.0"
 anyhow.workspace = true
 serde.workspace = true
 nokhwa.workspace = true
 attent-camera.workspace = true
+attent-activity.workspace = true
 attent-model.workspace = true
 image = { workspace = true, features = ["jpeg"] }
 base64 = "0.22"

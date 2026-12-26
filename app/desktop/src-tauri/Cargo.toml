@@ -1,6 +1,6 @@
 [package]
 name = "attentracker-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 build = "build.rs"
@@ -9,13 +9,16 @@ build = "build.rs"
 [workspace]
 
 [build-dependencies]
+sha2 = "0.10"
 tauri-build = { version = "2", features = [] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+attent-camera = { path = "../../../crates/attent-camera" }
+tauri = { version = "2", features = ["tray-icon"] }
 attent-core = { path = "../../../crates/attent-core" }
 tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 # Only optimize the hot CV crates in dev mode. Avoid recompiling the

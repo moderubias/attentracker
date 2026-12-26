@@ -7,11 +7,18 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FrameTimings {
     pub capture_ms: f64,
+    /// Interval between successive frame receipts, not the hardware sensor FPS.
+    pub receive_period_ms: Option<f64>,
+    /// Time from completed frame receipt to publication of the numeric snapshot.
+    pub post_capture_age_ms: f64,
+    pub snapshot_lock_wait_ms: f64,
+    /// Identical backend timestamp; not proof of identical image pixels.
+    pub driver_timestamp_unchanged: bool,
     pub decode_ms: f64,
     pub preprocess_ms: f64,
     pub inference_ms: f64,
     pub postprocess_ms: f64,
-    pub preview_ms: f64,
+    /// Time spent dispatching an RGB copy to the async encoder; not JPEG encode time.
     pub pipeline_ms: f64,
     pub iteration_ms: f64,
     pub period_ms: Option<f64>,
@@ -37,9 +44,14 @@ impl DiagnosticsWindow {
         self.timings.push(timings);
     }
 
-    pub(crate) fn report_if_due(&mut self, interval_ms: u64, preview_enabled: bool) {
+    pub(crate) fn report_if_due(
+        &mut self,
+        interval_ms: u64,
+        preview_enabled: bool,
+        model_input_side: u32,
+    ) {
         if self.started.elapsed() >= REPORT_INTERVAL {
-            self.report("periodic", interval_ms, preview_enabled);
+            self.report("periodic", interval_ms, preview_enabled, model_input_side);
         }
     }
 
@@ -48,6 +60,7 @@ impl DiagnosticsWindow {
         reason: &str,
         interval_ms: u64,
         preview_enabled: bool,
+        model_input_side: u32,
     ) {
         let elapsed = self.started.elapsed().as_secs_f64();
         let frames = self.timings.len();
@@ -65,6 +78,11 @@ impl DiagnosticsWindow {
         let iteration_avg_ms = average(&self.timings, |x| x.iteration_ms);
         let iteration_p95_ms = percentile(&self.timings, |x| x.iteration_ms, 95);
         let period_avg_ms = average_present(&self.timings, |x| x.period_ms);
+        let unchanged_driver_timestamps = self
+            .timings
+            .iter()
+            .filter(|x| x.driver_timestamp_unchanged)
+            .count();
 
         info!(
             target: "attent_core::telemetry",
@@ -74,8 +92,16 @@ impl DiagnosticsWindow {
             elapsed_s = elapsed,
             fps,
             target_interval_ms = interval_ms,
+            model_input_side,
             preview_enabled,
             capture_avg_ms = average(&self.timings, |x| x.capture_ms),
+            capture_p95_ms = percentile(&self.timings, |x| x.capture_ms, 95),
+            capture_max_ms = max_value(&self.timings, |x| x.capture_ms),
+            receive_period_avg_ms = average_present(&self.timings, |x| x.receive_period_ms),
+            post_capture_age_avg_ms = average(&self.timings, |x| x.post_capture_age_ms),
+            post_capture_age_p95_ms = percentile(&self.timings, |x| x.post_capture_age_ms, 95),
+            snapshot_lock_wait_p95_ms = percentile(&self.timings, |x| x.snapshot_lock_wait_ms, 95),
+            unchanged_driver_timestamps,
             decode_avg_ms = average(&self.timings, |x| x.decode_ms),
             preprocess_avg_ms = average(&self.timings, |x| x.preprocess_ms),
             inference_avg_ms,
@@ -83,11 +109,13 @@ impl DiagnosticsWindow {
             inference_p95_ms,
             inference_max_ms,
             postprocess_avg_ms = average(&self.timings, |x| x.postprocess_ms),
-            preview_avg_ms = average(&self.timings, |x| x.preview_ms),
             pipeline_avg_ms,
+            pipeline_p95_ms = percentile(&self.timings, |x| x.pipeline_ms, 95),
+            pipeline_max_ms = max_value(&self.timings, |x| x.pipeline_ms),
             iteration_avg_ms,
             iteration_p95_ms,
             period_avg_ms,
+            period_p95_ms = rank(self.timings.iter().filter_map(|x|x.period_ms).collect(),95),
             planned_sleep_avg_ms = average(&self.timings, |x| x.planned_sleep_ms),
             scheduler_gap_avg_ms = average_present(&self.timings, |x| x.scheduler_gap_ms),
             "monitor performance summary"
@@ -123,12 +151,14 @@ fn average_present(values: &[FrameTimings], f: impl Fn(&FrameTimings) -> Option<
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-fn percentile(
-    values: &[FrameTimings],
-    f: impl Fn(&FrameTimings) -> f64,
-    percent: usize,
-) -> f64 {
-    let mut sorted: Vec<f64> = values.iter().map(f).collect();
+fn percentile(values: &[FrameTimings], f: impl Fn(&FrameTimings) -> f64, percent: usize) -> f64 {
+    rank(values.iter().map(f).collect(), percent)
+}
+
+fn rank(mut sorted: Vec<f64>, percent: usize) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
     sorted.sort_unstable_by(f64::total_cmp);
     let index = (sorted.len() * percent).div_ceil(100).saturating_sub(1);
     sorted[index.min(sorted.len() - 1)]
@@ -155,17 +185,32 @@ mod tests {
 
     #[test]
     fn scheduler_gap_separates_processing_sleep_and_extra_delay() {
-        assert_eq!(scheduler_gap_ms(Some(386.0), Some((296.0, 0.0))), Some(90.0));
-        assert_eq!(scheduler_gap_ms(Some(750.0), Some((249.0, 501.0))), Some(0.0));
+        assert_eq!(
+            scheduler_gap_ms(Some(386.0), Some((296.0, 0.0))),
+            Some(90.0)
+        );
+        assert_eq!(
+            scheduler_gap_ms(Some(750.0), Some((249.0, 501.0))),
+            Some(0.0)
+        );
         assert_eq!(scheduler_gap_ms(None, None), None);
     }
 
     #[test]
     fn missing_period_does_not_distort_average() {
         let values = [
-            FrameTimings { period_ms: None, ..FrameTimings::default() },
-            FrameTimings { period_ms: Some(250.0), ..FrameTimings::default() },
-            FrameTimings { period_ms: Some(500.0), ..FrameTimings::default() },
+            FrameTimings {
+                period_ms: None,
+                ..FrameTimings::default()
+            },
+            FrameTimings {
+                period_ms: Some(250.0),
+                ..FrameTimings::default()
+            },
+            FrameTimings {
+                period_ms: Some(500.0),
+                ..FrameTimings::default()
+            },
         ];
         assert_eq!(average_present(&values, |x| x.period_ms), 375.0);
     }

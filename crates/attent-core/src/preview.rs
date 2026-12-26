@@ -1,9 +1,14 @@
 //! Ephemeral, opt-in diagnostic frames. Never persist or log camera pixels.
 use anyhow::Result;
+#[cfg(test)]
 use attent_camera::CapturedFrame;
 use attent_model::FaceDetection;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::{FilterType, resize}};
+use image::{
+    ExtendedColorType,
+    codecs::jpeg::JpegEncoder,
+    imageops::{FilterType, resize},
+};
 use serde::Serialize;
 
 const MAX_PREVIEW_WIDTH: u32 = 640;
@@ -20,7 +25,7 @@ pub struct FaceOverlay {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FramePreview {
-    /// Sequence number of the same frame used to calculate the overlays.
+    /// Sequence number of the displayed image. See detection_sequence for the overlay.
     pub sequence: u64,
     /// Original image dimensions. Overlays are expressed in these coordinates.
     pub width: u32,
@@ -28,17 +33,33 @@ pub struct FramePreview {
     /// An in-memory JPEG data URL; returned only when preview is opted into.
     pub data_url: String,
     pub faces: Vec<FaceOverlay>,
+    /// Detection is from an earlier analyzed frame in live preview mode.
+    /// None means there is no sufficiently recent detection to overlay.
+    pub detection_sequence: Option<u64>,
+    pub detection_age_ms: Option<f64>,
 }
 
+#[cfg(test)]
 pub fn encode_preview(frame: &CapturedFrame, faces: &[FaceDetection]) -> Result<FramePreview> {
-    let (width, height) = frame.rgb.dimensions();
+    encode_preview_rgb(&frame.rgb, frame.meta.sequence, faces)
+}
+
+/// Encode only the opt-in diagnostic image; accepts owned RGB data forwarded
+/// to a separate worker so JPEG compression does not block YuNet inference.
+pub fn encode_preview_rgb(
+    rgb: &image::RgbImage,
+    sequence: u64,
+    faces: &[FaceDetection],
+) -> Result<FramePreview> {
+    let (width, height) = rgb.dimensions();
     let mut jpeg = Vec::new();
     {
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY);
         if width > MAX_PREVIEW_WIDTH {
             let scaled_height = ((height as u64 * MAX_PREVIEW_WIDTH as u64 + width as u64 / 2)
-                / width as u64).max(1) as u32;
-            let scaled = resize(&frame.rgb, MAX_PREVIEW_WIDTH, scaled_height, FilterType::Triangle);
+                / width as u64)
+                .max(1) as u32;
+            let scaled = resize(rgb, MAX_PREVIEW_WIDTH, scaled_height, FilterType::Triangle);
             encoder.encode(
                 scaled.as_raw(),
                 scaled.width(),
@@ -46,12 +67,12 @@ pub fn encode_preview(frame: &CapturedFrame, faces: &[FaceDetection]) -> Result<
                 ExtendedColorType::Rgb8,
             )?;
         } else {
-            encoder.encode(frame.rgb.as_raw(), width, height, ExtendedColorType::Rgb8)?;
+            encoder.encode(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)?;
         }
     }
 
     Ok(FramePreview {
-        sequence: frame.meta.sequence,
+        sequence,
         width,
         height,
         data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)),
@@ -63,6 +84,8 @@ pub fn encode_preview(frame: &CapturedFrame, faces: &[FaceDetection]) -> Result<
                 confidence: f.confidence,
             })
             .collect(),
+        detection_sequence: None,
+        detection_age_ms: None,
     })
 }
 

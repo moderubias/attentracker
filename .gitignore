@@ -8,3 +8,21 @@ dist/
 # Generated from assets/icons/icon.jpg by the Tauri build script.
 app/desktop/src-tauri/icons/icon.png
 # Track Cargo.lock for reproducible application builds.
+
+# Downloaded separately and SHA-256 checked from OpenCV Zoo.
+/models/yunet-dynamic.onnx
+
+# Optional model downloads are external assets, never Git-tracked.
+/models/experimental/
+
+# Local IDE, analysis output, mobile build products and signing material
+.serena/
+app/android/.gradle/
+app/android/**/build/
+app/android/local.properties
+app/android/app/src/main/jniLibs/
+app/desktop/src-tauri/icons/icon.ico
+*.p12
+*.jks
+*.keystore
+*.mobileprovision

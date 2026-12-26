@@ -1,37 +1,45 @@
 # Attentracker / Observation Studio
 
-Tauri 2 + Svelte 5, powered by `attent-core` (Rust). This is a
-**diagnostic prototype**: it detects faces and measures the capture,
-preprocessing, inference and postprocessing pipeline. It does **not**
-infer productivity, attention, user identity, or phone use.
+Tauri 2 + Svelte 5, powered by `attent-core` (Rust). Track eight
+[estimated states](../../docs/session-insights.md), inspect the timeline
+and profile the local camera and inference pipeline.
 
 ## Run
 
 ```sh
 cd app/desktop
+python3 ../../scripts/release-models.py
 pnpm install
 pnpm tauri dev
 ```
 
 Prerequisites: Rust, pnpm, and Tauri 2 platform libraries (WebKitGTK
-4.1 on Linux, WebView2 on Windows). The ONNX model is currently loaded
-from the source checkout `models/yunet.onnx`. Packaging is not yet
-supported; `bundle.active = false`.
+4.1 on Linux, WebView2 on Windows). The binary embeds verified YuNet models. Without dynamic weights, only
+640 px is available. ATTENT_MODEL_PATH overrides the built-in models.
+Packaging remains disabled.
 
 The Rust build script converts `assets/icons/icon.jpg` to an RGBA PNG
 before the Tauri context is generated. The resulting PNG is ignored in Git.
 
 ## Using the diagnostics
 
-1. Choose a camera index and sample period (default: 250ms). Use the Eco, Balanced, or Max throughput presets. Max throughput (0ms) disables artificial sleep between successive inference passes; this does not eliminate inference latency.
-2. Press **Start monitoring**. The camera stays off before this action.
-3. Press **Show camera preview** to opt into seeing sampled camera images.
-   The preview displays *the exact frame used for the overlays*, so it
-   updates with model inference rather than at hardware camera FPS.
-4. Inspect bounding boxes, five landmarks and stage timings to see which
-   operation is limiting the actual analysis frequency.
-5. Press **Hide camera preview** to immediately drop the compressed
-   thumbnail buffer; **Stop** releases the camera and worker.
+1. Choose a camera, then choose 1/s, 4/s or Max. Other sampling periods
+   (0–60000 ms) and input sizes are available under Analysis settings.
+2. Enable the optional idle, reading, nearby phone and speech signals as desired. Press Start monitoring.
+3. Show camera preview is opt-in. The frame number identifies the live
+   image. The overlay has its own source frame and time difference, capped at
+   350 ms when queued. On slow systems, select **Analyzed frames only**
+   before enabling preview. This sends the exact image processed by YuNet
+   together with its own boxes, at the analysis rate. Leaving Observation or
+   hiding the window revokes preview.
+4. Stop releases the camera. Pause closes the segment, and Resume starts a
+   fresh one without showing old frames. Enabling tray controls is optional.
+   Minimize for background use. Closing the window ends monitoring.
+5. The local summary separates presence, absence, groups and gaps. Time
+   with a usable idle signal overlaps these categories. Settings can
+   enable storage of future summaries, delete them or export a numeric
+   CSV to Downloads. The file uses Unix milliseconds in UTC. Disabling
+   history after confirmation clears local summaries, leaving exports intact.
 
 **Privacy:** without preview, the UI receives only numerical observations.
 With preview enabled, in-memory JPEG images are passed to the *local
@@ -39,15 +47,17 @@ Tauri WebView only*. No image file is written by the application and no
 network upload or remote telemetry is implemented. Users can nevertheless
 take screenshots; consider other people in the camera's field of view.
 
-The project uses system fonts only and does not fetch remote UI assets.
+The UI ships Manrope and the Kiyoro SVG mark locally. The mark is the original kiyo.ro asset mark-d4acd8dbab67.svg.
 
 ## Diagnostic logging
+
+For reproducible Arch Linux commands, the new UI/IPC watchdog, per-stage fields, and privacy guidance, see [the diagnostics runbook](../../docs/diagnostics.md).
+
 
 All logs are written by the Rust backend to the terminal running Tauri.
 The default logging level reports startup/shutdown, camera negotiation,
 preview permission changes, failures, and one performance window approximately
-every 5 seconds. These events contain numbers only, never images, keyboard
-input, audio, or the JPEG/base64 preview.
+every 5 seconds. Logs can include device names and paths in errors. Do not share raw logs without review.
 
 For a **shareable verbose trace** on Linux, run from `app/desktop`:
 
@@ -65,7 +75,7 @@ Tract execution, and output copies. `attent_camera::capture` TRACE
 reports image resolution and capture/decode durations.
 
 To compare scheduling fairly: use the same camera, lighting and preview
-setting; run Balanced for at least 30 seconds, stop, then Max throughput
+setting; run 4/s for at least 30 seconds, stop, then Max
 for 30 seconds. Repeat once. Window-to-window variation matters more than
 a single instantaneous FPS number. Switch the camera preview OFF for
 the first comparison, then ON for a second pair of trials.
@@ -78,10 +88,10 @@ There is no automatic upload.
 
 ## Performance interpretation
 
-The main latency number measures camera wait + MJPEG decode + tensor prep
-+ Tract inference + NMS, **not just ONNX inference**. Preview JPEG cost is
-measured separately. Actual model observation FPS is the reciprocal of the
-period between completed sampling passes, not the camera nominal FPS.
+Analysis time includes tensor preparation, inference, postprocessing
+and activity classification. Camera acquisition and decode run in parallel.
+The independent preview worker reports encoding in preview_window.
+The profiler shows up to 4096 latency samples over 30 seconds.
 
 The Tauri development workspace enables `opt-level = 2` only for
 selected CV and Tract crates, not the entire GTK/Tauri dependency tree.
@@ -89,8 +99,7 @@ This makes runtime measurements more representative than Rust's fully
 unoptimized defaults, at the cost of extra compilation and disk usage.
 Use the profiler to compare before and after results, rather than assume
 a particular speedup. At 0ms, the sequential worker runs continuously; observed
-FPS is bounded by the entire model-processing pass and may raise CPU usage. A truly fluid raw camera preview would require a
-separate capture/preview loop and remains future work.
+FPS is bounded by the entire model-processing pass and may raise CPU usage.
 
 The Tauri subproject is a separate Cargo workspace. Check it separately:
 
@@ -106,9 +115,3 @@ cargo fmt --all --check
 cargo check --workspace
 cargo test --workspace
 ```
-
-## Planned, not implemented
-
-Activity source tracking, SQLite session history, Kernix temporal
-classification, phone detection, charts, image export, and packaged
-installers are out of scope for this diagnostic milestone.
